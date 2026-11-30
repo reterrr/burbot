@@ -169,8 +169,12 @@ Studio's **Open snapshot** button against the disposable stack.
 ```sh
 BURBOT_TEST_FIREFOX_BIN=/path/to/firefox \
 BURBOT_TEST_GECKODRIVER_BIN=/path/to/geckodriver \
-python3 tests/monitoring_browser/run.py --extension ../extension
+python3 tests/monitoring_browser/run.py --extension ../extension --studio ../burbot-fe
 ```
+
+For GitHub Actions, dispatch **Firefox monitoring integration** with the matching
+`extension_ref` and `studio_ref` revisions to run this combined test. Dispatch
+without these inputs to run the Docker worker test.
 
 ### Verify a trusted installation
 
