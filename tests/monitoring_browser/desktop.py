@@ -12,6 +12,7 @@ import signal
 import socket
 import socketserver
 import subprocess
+import sys
 import threading
 import zipfile
 from urllib.error import URLError
@@ -288,8 +289,48 @@ def open_studio(stack, directory, studio):
         try:
             eventually(ready, "Studio Vite server", seconds=20)
             yield origin
+        except Exception:
+            log.seek(0)
+            print(
+                log.read().replace(stack.env["MONITORING_ADMIN_TOKEN"], "<operator token>"),
+                file=sys.stderr,
+            )
+            raise
         finally:
             stop(process, group=True)
+
+
+def click_studio_snapshot(browser, url, snapshot_id):
+    def click():
+        return browser.script(
+            """
+            const button = [...document.querySelectorAll('button')].find(
+              item => item.getAttribute('aria-label') === 'Open snapshot #' + arguments[0]);
+            if (!button || button.disabled) return false;
+            button.click();
+            return true;
+            """,
+            snapshot_id,
+        )
+
+    browser.command("/url", {"url": url})
+    try:
+        eventually(click, "Studio Open Snapshot button", seconds=20)
+    except AssertionError:
+        # A cold Vite optimizer can invalidate a dependency while loading a lazy route.
+        # Reload before any click so a retry cannot queue a duplicate command.
+        browser.command("/refresh", {})
+        try:
+            eventually(click, "Studio Open Snapshot button after reload", seconds=20)
+        except AssertionError:
+            failures = browser.script("""
+              return performance.getEntriesByType('resource')
+                .filter(item => item.responseStatus >= 400 &&
+                  item.name.startsWith(location.origin + '/'))
+                .map(item => [new URL(item.name).pathname, item.responseStatus]);
+            """)
+            print(f"Studio resource errors: {failures}", file=sys.stderr)
+            raise
 
 
 def check_desktop(stack, directory, extension, studio, agents, source_id, full_job, full):
@@ -316,20 +357,8 @@ def check_desktop(stack, directory, extension, studio, agents, source_id, full_j
         )
         if studio:
             origin = context.enter_context(open_studio(stack, directory, studio))
-            browser.command("/url", {"url": f"{origin}/#/monitoring/sources/{source_id}"})
-            eventually(
-                lambda: browser.script(
-                    """
-                    const button = [...document.querySelectorAll('button')].find(
-                      item => item.getAttribute('aria-label') === 'Open snapshot #' + arguments[0]);
-                    if (!button || button.disabled) return false;
-                    button.click();
-                    return true;
-                """,
-                    full["snapshotId"],
-                ),
-                "Studio Open Snapshot button",
-                seconds=20,
+            click_studio_snapshot(
+                browser, f"{origin}/#/monitoring/sources/{source_id}", full["snapshotId"]
             )
             eventually(
                 lambda: browser.script(
