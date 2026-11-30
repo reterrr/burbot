@@ -659,6 +659,19 @@ class TasksService:
     # Tasks
     # ========================================================
 
+    async def create_workflow_task(
+        self, workflow_id: int, request: dto.TaskCreateRequest
+    ) -> dto.TaskDetailResponse:
+        async with self._transaction():
+            workflow = await self._get_workflow(workflow_id, for_update=True)
+            self._ensure_workflow_active(workflow)
+            if (request.source_id, request.source_snapshot_id) != (
+                workflow.source_id, workflow.source_snapshot_id
+            ):
+                raise TaskConflict("The selected source or snapshot does not match this workflow")
+            task = await self._create_task_row(workflow_id, request)
+            return await self._task_detail_response(task, workflow)
+
     async def create_task(
             self,
             request: dto.TaskCreateRequest,

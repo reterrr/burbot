@@ -28,7 +28,8 @@ from monitoring.check_display import check_display
 from monitoring.models import MonitoringJob, MonitoringSource
 from monitoring.review import safe_diagnostics
 from sources.schemas.models import Source
-from tasks.api.dto import TaskStatusChangeRequest
+from tasks.api.dto import TaskCreateRequest, TaskStatusChangeRequest
+from tasks.exceptions.exceptions import TaskConflict
 from tasks.services.task import TasksService
 
 pytestmark = pytest.mark.asyncio
@@ -136,12 +137,19 @@ async def test_arleg_shared_evidence_paths_and_task_decision(domain, client, min
     assert details["display"]["objects"][0]["id"] == operator.id
     assert details["display"]["fields"][0]["name"] == "Obszar"
     assert details["display"]["source"]["url"] == src.url
-    snapshot_ref = next(
-        r for r in details["references"] if r["reference_type"] == "source_snapshot"
-    )
-    recorded = details["display"]["referenceDisplays"][str(snapshot_ref["id"])]
-    assert recorded["sourceId"] == src.id and recorded["capturedAt"]
-    assert now["sourceSnapshotId"] == snapshot_ref["reference_id"]
+    origin = (await client.get(f"/monitoring/reviews/{task}", headers=OPERATOR)).json()
+    assert origin["checkId"] == field["task"]["originCheckId"] == previous["jobId"]
+    assert origin["snapshot"]["id"] == previous["sourceSnapshotId"]
+    snapshots = {snap["id"]: snap for snap in (origin["snapshot"], payload["snapshot"])}
+    attached = {
+        r["reference_id"]: details["display"]["referenceDisplays"][str(r["id"])]
+        for r in details["references"]
+        if r["reference_type"] == "source_snapshot"
+    }
+    assert origin["snapshot"]["id"] in attached
+    for snapshot_id, recorded in attached.items():
+        assert recorded["sourceId"] == snapshots[snapshot_id]["source_id"]
+        assert recorded["capturedAt"] == snapshots[snapshot_id]["fetched_at"]
     grouped = (
         await client.get(
             "/monitoring/objects", headers=OPERATOR, params={"search": "BUR-R16", "limit": 1}
@@ -280,6 +288,16 @@ async def test_arleg_shared_evidence_paths_and_task_decision(domain, client, min
         and r["reference_id"] == previous["sourceSnapshotId"]
     )
     assert labels[str(historical["id"])]["capturedAt"] != detail["display"]["snapshotAt"]
+    async with domain.factory() as session:
+        with pytest.raises(TaskConflict, match="does not match"):
+            await TasksService(session).create_workflow_task(
+                wid,
+                TaskCreateRequest(
+                    source_id=unrelated.id,
+                    source_snapshot_id=now["sourceSnapshotId"],
+                    type="review_business_object",
+                ),
+            )
 
 
 async def test_failure_diagnostics_are_scoped_and_safe(domain, client):

@@ -168,10 +168,7 @@ async def create_task(
         request: dto.TaskCreateRequest,
         service: TasksServiceDep,
 ) -> dto.TaskDetailResponse:
-    return await service.create_task(
-        workflow_id,
-        request,
-    )
+    return await service.create_workflow_task(workflow_id, request)
 
 
 # ============================================================
