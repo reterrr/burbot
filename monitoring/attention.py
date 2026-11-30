@@ -4,6 +4,8 @@ from typing import Literal
 
 from sqlalchemy import text
 
+from monitoring.business_context import SEARCH_CTES, source_contexts, source_search, times
+from monitoring.check_display import check_display, safe_error_code
 from monitoring.presentation import display_text
 
 AttentionIssue = Literal[
@@ -35,13 +37,12 @@ MONITORING_TASKS = """
 """
 OPEN_TASKS = "status IN ('pending', 'in_progress') AND workflow_status = 'active'"
 
-ATTENTION = text(f"""
-    WITH candidates AS (
+ATTENTION = f"""
+    WITH RECURSIVE {{search_ctes}} candidates AS (
         SELECT s.id, s.url, s.state, f.original_name AS name
         FROM monitoring_sources ms JOIN sources s ON s.id = ms.source_id
         LEFT JOIN stored_files f ON f.id = s.file_id
-        WHERE CASE WHEN CAST(:source_id AS bigint) IS NOT NULL THEN s.id = :source_id
-                   ELSE :search = '' OR strpos(lower(s.url), lower(:search)) > 0 END
+        WHERE (CAST(:source_id AS bigint) IS NOT NULL AND s.id = :source_id) OR {{search_clause}}
     ),
     task_totals AS (
         SELECT source_id, count(*) AS open_tasks,
@@ -55,7 +56,9 @@ ATTENTION = text(f"""
     outcomes AS (
         SELECT s.*, j.id AS job_id, j.status AS job_status, j.source_snapshot_id,
                j.error_code, coalesce(j.completed_at, c.processed_at, j.created_at) AS checked_at,
-               c.change_status,
+               j.claimed_at, j.attempt_count, j.processing_attempts,
+               j.archive_result, j.snapshot_policy,
+               c.acquired_at, c.field_results, c.change_status,
                c.change_status IN ('CONTENT_CHANGED', 'STRUCTURE_CHANGED',
                                     'CONTENT_AND_STRUCTURE_CHANGED') AS source_changed,
                coalesce(t.open_tasks, 0) AS open_tasks,
@@ -64,7 +67,9 @@ ATTENTION = text(f"""
         FROM candidates s
         LEFT JOIN LATERAL (
             SELECT j.id, j.status, j.source_snapshot_id, j.error_code,
-                   j.completed_at, j.created_at
+                   j.completed_at, j.created_at, j.claimed_at, j.attempt_count,
+                 j.processing_attempts,
+                   j.archive_result, j.snapshot_policy
             FROM monitoring_jobs j
             WHERE j.source_id = s.id AND j.status IN ('completed', 'failed')
             ORDER BY j.created_at DESC, j.id DESC
@@ -136,14 +141,16 @@ ATTENTION = text(f"""
         OFFSET :offset LIMIT :limit
     ) page ON true
     ORDER BY CASE WHEN :sort = 'priority' THEN priority END, checked_at DESC NULLS LAST, id
-""")
+"""
 
 
-async def attention_sources(session, *, search, issue, sort, include_all, offset, limit):
+async def attention_sources(
+    session, *, search, issue, sort, include_all, offset, limit, business_search=False
+):
     search = search.strip()
     digits = search.removeprefix("#")
     source_id = None
-    if digits.isascii() and digits.isdecimal():
+    if (not business_search or search.startswith("#")) and digits.isascii() and digits.isdecimal():
         digits = digits.lstrip("0")
         source_id = int(digits or "0") if len(digits) <= 19 else 0
         if source_id >= 2**63:
@@ -151,8 +158,19 @@ async def attention_sources(session, *, search, issue, sort, include_all, offset
     rows = (
         (
             await session.execute(
-                ATTENTION,
+                text(
+                    ATTENTION.replace(
+                        "{search_ctes}",
+                        SEARCH_CTES + "," if search and source_id is None else "",
+                    ).replace(
+                        "{search_clause}",
+                        source_search()
+                        if search and source_id is None
+                        else ("false" if search else "true"),
+                    )
+                ),
                 {
+                    **times(),
                     "search": search,
                     "source_id": source_id,
                     "issue": issue or "",
@@ -166,6 +184,7 @@ async def attention_sources(session, *, search, issue, sort, include_all, offset
         .mappings()
         .all()
     )
+    contexts = await source_contexts(session, [r["id"] for r in rows if r["id"] is not None])
     return {
         "total": rows[0]["total"],
         "offset": offset,
@@ -176,13 +195,25 @@ async def attention_sources(session, *, search, issue, sort, include_all, offset
                 "url": row["url"],
                 "name": display_text(row["name"]),
                 "state": row["state"],
+                "associatedObjects": contexts[row["id"]],
                 "lastCheck": {
                     "id": row["job_id"],
                     "status": row["job_status"],
                     "checkedAt": row["checked_at"],
                     "changeStatus": row["change_status"],
-                    "errorCode": row["error_code"],
+                    "errorCode": safe_error_code(row["error_code"]),
                     "snapshotId": row["source_snapshot_id"],
+                    **check_display(
+                        status=row.job_status,
+                        code=row.error_code,
+                        claimed=row.claimed_at,
+                        acquired=row.acquired_at,
+                        attempts=row.attempt_count,
+                        processing=row.processing_attempts,
+                        results=row.field_results,
+                        policy=row.snapshot_policy,
+                        archive=row.archive_result,
+                    ),
                 }
                 if row["job_id"]
                 else None,

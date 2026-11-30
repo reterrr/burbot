@@ -172,7 +172,7 @@ async def test_reference_fallback_and_declared_display_field(domain):
     assert (await present(domain, obj, "project_id"))["project_id"]["label"] == "Preferred name"
     no_name = await domain.make(project_id=unnamed.object_id)
     display = (await present(domain, no_name, "project_id"))["project_id"]
-    assert display["resolved"] and display["label"] == f"BusinessObject #{unnamed.object_id}"
+    assert display["resolved"] and display["label"] == "Unnamed"
 
     async with domain.factory.begin() as session:
         await session.execute(
@@ -194,7 +194,7 @@ async def test_reference_fallback_and_declared_display_field(domain):
         display = (await present(domain, obj, "project_id"))["project_id"]
         assert display["rawValue"] == bad_target and not display["resolved"]
         assert display["label"] == (
-            "Invalid BusinessObject ID" if bad_target is True else f"BusinessObject #{bad_target}"
+            "Invalid BusinessObject ID" if bad_target is True else "Reference not configured"
         )
         assert "entityId" not in display.get("target", {})
 
@@ -319,3 +319,18 @@ async def test_task_and_source_review_share_presentation_for_recorded_evidence(
     assert refs["business_field"]["label"] == "Projekt"
     assert refs["business_object_field"]["label"] == "Projekt · Application A"
     assert (await client.get(f"/monitoring/reviews/{task_id}")).status_code == 401
+
+
+async def test_nested_reference_display_uses_typed_leaves():
+    from monitoring.presentation import definition_type, value_display
+
+    schema = {
+        "type": "list",
+        "item": {"type": "list", "item": {"type": "reference", "reference_entity_id": 7}},
+    }
+    display = value_display(
+        definition_type(schema), [[34], []], {34: (7, "powiat zgorzelecki")}, {}
+    )
+    assert display.items[0].items[0].label == "powiat zgorzelecki"
+    assert display.items[0].items[0].target.id == 34
+    assert display.items[1].items == []

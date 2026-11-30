@@ -115,6 +115,19 @@ async def list_source_workflows(
 # ============================================================
 
 
+@router.get("/workflows", response_model=dto.WorkflowListResponse)
+async def browse_workflows(
+    service: TasksServiceDep,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    source: int | None = Query(None, gt=0),
+    search: str | None = Query(None, max_length=250),
+):
+    return await service.list_source_workflows(
+        source, dto.Pagination(offset=offset, limit=limit), display=True, search=search
+    )
+
+
 @router.get(
     "/workflows/{workflow_id}",
     response_model=dto.WorkflowResponse,
@@ -122,9 +135,10 @@ async def list_source_workflows(
 async def get_workflow(
         workflow_id: PositiveId,
         service: TasksServiceDep,
+        display: bool = False,
 ) -> dto.WorkflowResponse:
     return await service.get_workflow(
-        workflow_id
+        workflow_id, display
     )
 
 
@@ -133,13 +147,14 @@ async def get_workflow(
     response_model=dto.TaskListResponse,
 )
 async def list_workflow_tasks(
-        workflow_id: PositiveId,
-        service: TasksServiceDep,
-        query: Pagination,
+    workflow_id: PositiveId,
+    service: TasksServiceDep,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    display: bool = False,
 ) -> dto.TaskListResponse:
     return await service.list_workflow_tasks(
-        workflow_id,
-        query,
+        workflow_id, dto.Pagination(offset=offset, limit=limit), display
     )
 
 
@@ -202,6 +217,11 @@ async def get_inbox(
 # ============================================================
 
 
+@router.get("/completed", response_model=dto.TaskInboxResponse)
+async def completed_tasks(service: TasksServiceDep, query: Annotated[dto.InboxQuery, Query()]):
+    return await service.get_inbox(query, completed=True)
+
+
 @router.get(
     "/{task_id}",
     response_model=dto.TaskDetailResponse,
@@ -209,9 +229,10 @@ async def get_inbox(
 async def get_task(
         task_id: PositiveId,
         service: TasksServiceDep,
+        display: bool = False,
 ) -> dto.TaskDetailResponse:
     return await service.get_task(
-        task_id
+        task_id, display
     )
 
 
