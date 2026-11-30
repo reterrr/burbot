@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from extraction.schemas.common import utc_now
 from monitoring.archives import blob_key, manifest_key
+from monitoring.capabilities import AgentCapability
 from monitoring.contracts import (
     MAX_BYTES,
     MAX_VISUAL_ARCHIVE_BYTES,
@@ -76,6 +77,7 @@ async def available_agents(session, source_id):
             .join(MonitoringSource, MonitoringSource.source_id == Source.id)
             .where(
                 MonitoringAgent.enabled.is_(True),
+                MonitoringAgent.capabilities.contains([AgentCapability.SNAPSHOT_OPEN]),
                 MonitoringAgent.snapshot_seen_at >= utc_now() - PRESENCE_TTL,
                 source_scope(MonitoringAgent.id, MonitoringAgent.trusted.is_(True)),
             )
@@ -121,6 +123,29 @@ async def command_row(session, command_id, *, agent_id=None, lock=True):
     if lock:
         expire(command)
     return command
+
+
+async def viewer_access_error(session, agent_id, source_id):
+    viewer = await session.get(MonitoringAgent, agent_id)
+    if viewer is not None and not viewer.enabled:
+        return "SNAPSHOT_VIEWER_REVOKED"
+    if viewer is None or AgentCapability.SNAPSHOT_OPEN not in viewer.capabilities:
+        return "SNAPSHOT_VIEWER_NOT_AUTHORIZED"
+    try:
+        await assert_source_scope(session, viewer, source_id)
+    except MonitoringError as error:
+        return error.code
+    return None
+
+
+async def command_status(session, command_id):
+    command = await command_row(session, command_id)
+    if command.state in ACTIVE_COMMANDS:
+        error = await viewer_access_error(session, command.target_agent_id, command.source_id)
+        if error is not None:
+            command.state = "failed"
+            command.error_code = error
+    return response(command)
 
 
 def repeat(command, request, context):
@@ -181,6 +206,10 @@ async def create_command(session, request):
         raise MonitoringError(409, "SNAPSHOT_AGENT_REQUIRED")
     agent = next((row for row in agents if request.target_agent_id in (None, row.id)), None)
     if agent is None:
+        if request.target_agent_id is not None:
+            error = await viewer_access_error(session, request.target_agent_id, request.source_id)
+            if error is not None:
+                raise MonitoringError(403, error)
         raise MonitoringError(409, "SNAPSHOT_AGENT_OFFLINE")
     await selector_details(
         session, request.source_id, request.snapshot_id, request.selector_context

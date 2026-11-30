@@ -9,6 +9,7 @@ from urllib.parse import parse_qsl, urlsplit
 from sqlalchemy import select
 from whatwg_url import parse_url
 
+from monitoring.capabilities import AgentCapability
 from monitoring.models import MonitoringAgent
 
 HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -112,9 +113,13 @@ def authorize_admin(offered, configured):
         raise MonitoringError(401, "INVALID_OPERATOR_TOKEN")
 
 
-async def authenticate_agent(session, token, *, lock=True) -> MonitoringAgent:
+async def authenticate_agent(
+    session, token, capability: AgentCapability, *, lock=True
+) -> MonitoringAgent:
     query = select(MonitoringAgent).where(MonitoringAgent.token_digest == token_digest(token))
     agent = await session.scalar(query.with_for_update() if lock else query)
     if agent is None or not agent.enabled:
         raise MonitoringError(401, "INVALID_AGENT_TOKEN")
+    if capability not in agent.capabilities:
+        raise MonitoringError(403, "AGENT_CAPABILITY_REQUIRED")
     return agent

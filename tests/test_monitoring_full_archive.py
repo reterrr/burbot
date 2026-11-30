@@ -26,7 +26,7 @@ from test_monitoring_postgres import (
 from test_monitoring_postgres import client as client
 from test_monitoring_postgres import minio as minio
 from test_selector_tree import css, part, recipe, tree
-from test_snapshot_open_commands import AGENT, open_command
+from test_snapshot_open_commands import AGENT, open_command, viewer
 from test_snapshot_open_commands import claim as claim_snapshot
 
 from extraction.schemas.common import utc_now
@@ -74,8 +74,9 @@ async def test_archive_modes_keep_evidence_and_replay_scoped(domain, client, min
     await add_tree(
         client, domain, row.id, domain.slot(owner, "name"), tree(recipe(part(css("#value"))))
     )
-    auth, agent_id = await agent(client, row.id)
-    other, _ = await agent(client, row.id)
+    auth, _ = await agent(client, row.id)
+    viewing, agent_id = await viewer(client, row.id)
+    other, _ = await viewer(client, row.id)
 
     async def capture(evidence=EVIDENCE):
         await enqueue(client, row.id)
@@ -256,7 +257,7 @@ async def test_archive_modes_keep_evidence_and_replay_scoped(domain, client, min
         f"/monitoring/sources/{row.id}/review", headers=OPERATOR, params={"checkId": full["jobId"]}
     )
     assert review.json()["selectedCheck"]["archive"]["status"] == "partial"
-    await claim_snapshot(client, auth, 204)
+    await claim_snapshot(client, viewing, 204)
     request = {
         "requestId": str(uuid4()),
         "sourceId": row.id,
@@ -265,19 +266,21 @@ async def test_archive_modes_keep_evidence_and_replay_scoped(domain, client, min
         "checkId": full["jobId"],
     }
     command = await open_command(client, request)
-    assert (await claim_snapshot(client, auth))["archiveVersion"] == FULL_ARCHIVE_VERSION
+    assert (await claim_snapshot(client, viewing))["archiveVersion"] == FULL_ARCHIVE_VERSION
     path = f"{AGENT}/{command['commandId']}"
-    metadata = await client.get(path + "/archive-manifest", headers=auth)
+    metadata = await client.get(path + "/archive-manifest", headers=viewing)
     assert metadata.json()["completeness"] == {"captured": 2, "missing": 1, "truncated": 1}
     assert metadata.headers["X-Burbot-Snapshot-SHA256"] == sha256(metadata.content).hexdigest()
-    css_response = await client.get(path + "/archive-objects/" + resource["sha256"], headers=auth)
+    css_response = await client.get(
+        path + "/archive-objects/" + resource["sha256"], headers=viewing
+    )
     assert css_response.content == CSS and css_response.headers["cache-control"] == "no-store"
     assert (await client.get(path + "/archive-manifest", headers=other)).status_code == 404
     assert (
-        await client.get(path + "/archive-objects/" + "0" * 64, headers=auth)
+        await client.get(path + "/archive-objects/" + "0" * 64, headers=viewing)
     ).status_code == 404
-    assert (await client.get(path + "/artifact", headers=auth)).content == EVIDENCE
-    await client.post(path + "/ack", json={"state": "opened"}, headers=auth)
+    assert (await client.get(path + "/artifact", headers=viewing)).content == EVIDENCE
+    await client.post(path + "/ack", json={"state": "opened"}, headers=viewing)
     minimal_command = await open_command(
         client,
         {
@@ -286,10 +289,10 @@ async def test_archive_modes_keep_evidence_and_replay_scoped(domain, client, min
             "checkId": plain["jobId"],
         },
     )
-    assert (await claim_snapshot(client, auth)).get("archiveVersion") is None
+    assert (await claim_snapshot(client, viewing)).get("archiveVersion") is None
     path = f"{AGENT}/{minimal_command['commandId']}"
-    assert (await client.get(path + "/archive-manifest", headers=auth)).status_code == 404
-    assert (await client.get(path + "/artifact", headers=auth)).content == EVIDENCE
+    assert (await client.get(path + "/archive-manifest", headers=viewing)).status_code == 404
+    assert (await client.get(path + "/artifact", headers=viewing)).content == EVIDENCE
 
     edited, edited_completion = await capture(EVIDENCE.replace(b"Current", b"Updated"))
     assert edited["snapshotMode"] == "full"

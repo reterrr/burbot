@@ -20,7 +20,7 @@ from sqlalchemy import (
     Uuid,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlmodel import Field, SQLModel
 
 from extraction.schemas.common import reference, utc_now
@@ -53,9 +53,17 @@ class MonitoringSource(SQLModel, table=True):
 
 class MonitoringAgent(SQLModel, table=True):
     __tablename__ = "monitoring_agents"
+    __table_args__ = (
+        CheckConstraint(
+            "cardinality(capabilities) = 1 "
+            "AND capabilities <@ ARRAY['monitoring.jobs', 'snapshot.open']",
+            name="monitoring_agent_capability",
+        ),
+    )
     id: UUID = Field(default_factory=uuid4, sa_column=Column(Uuid, primary_key=True))
     name: str = Field(sa_column=Column(String(150), nullable=False))
     token_digest: str = Field(sa_column=Column(String(64), nullable=False, unique=True))
+    capabilities: list[str] = Field(sa_column=Column(ARRAY(Text), nullable=False))
     enabled: bool = Field(default=True, sa_column=Column(Boolean, nullable=False))
     trusted: bool = Field(
         default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))

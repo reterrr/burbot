@@ -1,7 +1,7 @@
 # Open a historical snapshot in Firefox
 
 Burbot Studio sends an operator request for an existing capture. The backend queues
-one command for one eligible Firefox agent. Firefox fetches the archived bytes
+one command for one connected desktop Firefox Snapshot Viewer. Firefox fetches the archived bytes
 through the backend, verifies them, and opens a top-level HTML document in Firefox.
 Studio displays the agent's acknowledgement. The capture remains in the private
 MinIO bucket throughout the workflow.
@@ -10,17 +10,26 @@ MinIO bucket throughout the workflow.
 
 1. Use the backend, Studio and Firefox extension versions with the snapshot bridge.
    Configure PostgreSQL, MinIO and the operator token as in [Monitoring setup](monitoring.md).
-2. Apply Alembic head so the backend includes `m106_monitoring_archive_modes`.
+2. Apply Alembic head so the backend includes `m107_monitoring_agent_caps` and
+   restart the API and worker.
    For the Docker stack, run `docker compose run --rm --no-deps initialize alembic upgrade head`.
 3. Run Studio on loopback with `BURBOT_API_TARGET` set to the backend origin and
    the backend's `MONITORING_ADMIN_TOKEN` set in the Vite server environment.
-4. Build the Firefox extension with `npm install` and `npm run build`. Load
+4. Register a viewer with the monitoring operator credential using
+   `POST /monitoring/agents/register`. Replace the example Source IDs with the
+   approved Sources the viewer can read.
+
+   ```json
+   {"name":"Desktop Firefox","capabilities":["snapshot.open"],"sourceIds":[15]}
+   ```
+
+5. Build the Firefox extension with `npm install` and `npm run build`. Load
    `dist/manifest.json` as a temporary add-on at `about:debugging#/runtime/this-firefox`
-   or install the updated signed extension. Configure its **Monitoring** settings
-   with the backend origin, MinIO upload origin and an issued agent token. Enable
-   the agent and keep Firefox running.
-5. In Studio, open Source Review and select the check that recorded the capture.
-   Choose **Open snapshot**, select the agent if Studio lists more than one, and
+   or install the updated signed extension. Enter the backend origin and the
+   issued `agentToken` in **Snapshot Viewer** and enable it. Firefox confirms
+   the viewer name and connection once polling succeeds.
+6. In Studio, open Source Review and select the check that recorded the capture.
+   Choose **Open snapshot**, select the viewer if Studio lists more than one, and
    wait for **Opened in Firefox**.
 
 **Open snapshot** is also available in Monitoring History, Evidence Review,
@@ -31,15 +40,19 @@ the recorded selector UUID, version UUID and extraction run ID when available.
 
 | Method and path | Credential | Purpose |
 | --- | --- | --- |
-| `GET /monitoring/sources/{source_id}/snapshot-agents` | Operator | List eligible Firefox agents seen by the snapshot receiver in the last 45 seconds. Returns `{agentId, name}` records. |
+| `GET /monitoring/sources/{source_id}/snapshot-agents` | Operator | List active, authorized viewers that polled in the last 45 seconds. Returns `{agentId, name}` records. |
 | `POST /monitoring/snapshots/open-commands` | Operator | Queue one command. Accepts `requestId` (UUID), `sourceId`, `snapshotId`, optional `targetAgentId` (UUID), `action: "open_snapshot"`, and optional `selectorContext: {extractionRunId, selectorUuid, selectorVersionUuid}`. |
 | `GET /monitoring/snapshots/open-commands/{command_id}` | Operator | Read `commandId`, action, Source, snapshot, target agent, creation and expiration timestamps, and `state` with optional `errorCode`. |
-| `POST /monitoring/agents/snapshot-commands/claim` | Agent | Record receiver presence. Return `204` while the agent has no work. A command includes `sourceUrl`, `capturedAt`, optional selector context, the pinned SelectorTree and recorded diagnostics when available. |
-| `GET /monitoring/agents/snapshot-commands/{command_id}/artifact` | Assigned agent | Return verified bytes for a live claim with `X-Burbot-Snapshot-Mime`, `X-Burbot-Snapshot-Size` and `X-Burbot-Snapshot-SHA256`. With `X-Burbot-Snapshot-Accept: visual-html-1`, return the visual archive when present and identify it with `X-Burbot-Snapshot-Format: visual-html-1`. Otherwise return the evidence. |
-| `POST /monitoring/agents/snapshot-commands/{command_id}/ack` | Assigned agent | Record `{"state":"opened"}` or `{"state":"failed","errorCode":"…"}`. Repeating the same result is idempotent. |
+| `GET /monitoring/agents/snapshot-commands/viewer` | `snapshot.open` | Verify viewer authorization and return its ID and name. |
+| `POST /monitoring/agents/snapshot-commands/claim` | `snapshot.open` | Record viewer presence. Return `204` when idle. A command includes `sourceUrl`, `capturedAt`, optional selector context, the pinned SelectorTree and recorded diagnostics when available. |
+| `GET /monitoring/agents/snapshot-commands/{command_id}/artifact` | Assigned viewer | Return verified bytes and integrity headers for a live claim. Request `visual-html-1` through `X-Burbot-Snapshot-Accept` to select a legacy visual archive when available. Other requests return canonical evidence. |
+| `GET /monitoring/agents/snapshot-commands/{command_id}/archive-manifest` | Assigned viewer | Return the verified full archive manifest. |
+| `GET /monitoring/agents/snapshot-commands/{command_id}/archive-objects/{digest}` | Assigned viewer | Return one verified object referenced by the command's archive. |
+| `POST /monitoring/agents/snapshot-commands/{command_id}/ack` | Assigned viewer | Record `{"state":"opened"}` or `{"state":"failed","errorCode":"…"}`. Repeating the same result is idempotent. |
 
 Use the same `requestId` when retrying an uncertain create response. A new
-command begins as `pending` and expires after 90 seconds. A claim sets `claimed`
+command begins as `pending` and expires after 90 seconds, or five minutes for a
+full archive. A claim sets `claimed`
 and may redeliver the same UUID until acknowledgement. Firefox records opening
 locally before creating a tab and reuses the result when a claim or acknowledgement
 repeats. Terminal states are `opened`, `failed` and `expired`. When a background
@@ -47,9 +60,11 @@ stops during tab creation and Firefox cannot confirm the tab, the agent reports
 `VIEWER_INTERRUPTED`. An operator can then issue a fresh command.
 
 Studio calls three allowlisted routes through the existing same-origin loopback
-Vite proxy. The proxy adds the server-side operator Bearer token. Agent routes
-use the registered agent's Bearer token directly. Delivery uses the existing
-approved Source grants in strict mode, or the designated trusted agent and
+Vite proxy. The proxy adds the server-side operator Bearer token. Viewer routes
+require `snapshot.open` and return HTTP 403 for a valid worker credential.
+Invalid and revoked credentials return HTTP 401. The extension stops polling
+after an authorization failure until the viewer settings are saved again.
+Delivery uses approved Source grants in strict mode, or the authorized trusted viewer and
 eligible enrolled Sources when trusted monitoring is enabled. The artifact read
 checks Source access again, verifies the capture's Source and StoredFile, and
 reads the file by stored MinIO key. The maximum size is 5 MiB for the evidence

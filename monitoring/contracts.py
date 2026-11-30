@@ -13,6 +13,7 @@ from extraction.schemas.selector_tree import (
     SelectorEvaluationResult,
     SelectorVersionDefinition,
 )
+from monitoring.capabilities import AgentCapability
 from monitoring.onboarding_config import PolicyName
 from monitoring.snapshot_config import (
     MAX_ARCHIVE_DOCUMENT_BYTES,
@@ -73,6 +74,7 @@ SnapshotCommandError = Literal[
     "VIEWER_INTERRUPTED",
     "SNAPSHOT_ARCHIVE_UNAVAILABLE",
 ]
+SnapshotViewerError = Literal["SNAPSHOT_VIEWER_REVOKED", "SNAPSHOT_VIEWER_NOT_AUTHORIZED"]
 
 
 class SnapshotSelectorContext(PortableModel):
@@ -105,7 +107,7 @@ class SnapshotCommandResponse(PortableModel):
     created_at: datetime
     expires_at: datetime
     state: SnapshotCommandState
-    error_code: SnapshotCommandError | None = None
+    error_code: SnapshotCommandError | SnapshotViewerError | None = None
 
 
 class ClaimedSnapshotCommand(SnapshotCommandResponse):
@@ -261,6 +263,7 @@ class Approval(PortableModel):
 
 class RegisterAgent(PortableModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
+    capabilities: list[AgentCapability] = Field(min_length=1, max_length=1)
     source_ids: list[Identifier] = Field(default_factory=list, max_length=250)
     trusted: bool = False
 
