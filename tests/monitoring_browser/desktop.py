@@ -258,6 +258,10 @@ def open_firefox(directory, extension, fixture_port, agents):
 @contextlib.contextmanager
 def open_studio(stack, directory, studio):
     api = stack.call("port", "bot", "8000", stdout=subprocess.PIPE).stdout.strip()
+    api_host, _, api_port = api.rpartition(":")
+    assert api_host == "127.0.0.1" and api_port.isdecimal() and int(api_port) > 0, (
+        f"Expected a loopback port for the Studio fixture API, got {api!r}"
+    )
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
@@ -300,39 +304,6 @@ def open_studio(stack, directory, studio):
             stop(process, group=True)
 
 
-def click_studio_snapshot(browser, url, snapshot_id):
-    def click():
-        return browser.script(
-            """
-            const button = [...document.querySelectorAll('button')].find(
-              item => item.getAttribute('aria-label') === 'Open snapshot #' + arguments[0]);
-            if (!button || button.disabled) return false;
-            button.click();
-            return true;
-            """,
-            snapshot_id,
-        )
-
-    browser.command("/url", {"url": url})
-    try:
-        eventually(click, "Studio Open Snapshot button", seconds=20)
-    except AssertionError:
-        # A cold Vite optimizer can invalidate a dependency while loading a lazy route.
-        # Reload before any click so a retry cannot queue a duplicate command.
-        browser.command("/refresh", {})
-        try:
-            eventually(click, "Studio Open Snapshot button after reload", seconds=20)
-        except AssertionError:
-            failures = browser.script("""
-              return performance.getEntriesByType('resource')
-                .filter(item => item.responseStatus >= 400 &&
-                  item.name.startsWith(location.origin + '/'))
-                .map(item => [new URL(item.name).pathname, item.responseStatus]);
-            """)
-            print(f"Studio resource errors: {failures}", file=sys.stderr)
-            raise
-
-
 def check_desktop(stack, directory, extension, studio, agents, source_id, full_job, full):
     port = int(
         stack.call("port", "fixture", "443", stdout=subprocess.PIPE).stdout.rsplit(":", 1)[1]
@@ -357,8 +328,20 @@ def check_desktop(stack, directory, extension, studio, agents, source_id, full_j
         )
         if studio:
             origin = context.enter_context(open_studio(stack, directory, studio))
-            click_studio_snapshot(
-                browser, f"{origin}/#/monitoring/sources/{source_id}", full["snapshotId"]
+            browser.command("/url", {"url": f"{origin}/#/monitoring/sources/{source_id}"})
+            eventually(
+                lambda: browser.script(
+                    """
+                    const button = [...document.querySelectorAll('button')].find(
+                      item => item.getAttribute('aria-label') === 'Open snapshot #' + arguments[0]);
+                    if (!button || button.disabled) return false;
+                    button.click();
+                    return true;
+                    """,
+                    full["snapshotId"],
+                ),
+                "Studio Open Snapshot button",
+                seconds=20,
             )
             eventually(
                 lambda: browser.script(
