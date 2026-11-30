@@ -135,6 +135,7 @@ async def seed(api):
             {
                 "name": "Browser fixture " + browser,
                 "sourceIds": list(ids.values()) if browser == "headless" else [ids["fixture"]],
+                "capabilities": ["monitoring.jobs" if browser == "headless" else "snapshot.open"],
             },
             status=201,
         )
@@ -149,6 +150,7 @@ async def job_state(identity):
             "attempts": job.attempt_count,
             "lease": str(job.lease_id),
             "error": job.error_code,
+            "agentId": str(job.agent_id) if job.agent_id else None,
             "hasEvidence": job.completion_json is not None,
         }
 
@@ -291,6 +293,18 @@ async def main(action, *args):
     ) as api:
         if action == "seed":
             return await seed(api)
+        if action == "roles":
+            workers = json.load(sys.stdin)
+            for role, path in (
+                ("headless", "/monitoring/agents/snapshot-commands/claim"),
+                ("desktop", "/monitoring/jobs/claim"),
+            ):
+                response = await api.post(
+                    path, headers={"Authorization": "Bearer " + workers[role]["agentToken"]}
+                )
+                assert response.status_code == 403
+                assert response.json()["detail"]["code"] == "AGENT_CAPABILITY_REQUIRED"
+            return True
         if action == "request":
             method, path = args
             data = json.load(sys.stdin)

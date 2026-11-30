@@ -5,7 +5,7 @@ previous one has finished. The flow writes due checks to PostgreSQL. The worker
 independently looks for verified uploads and submits their processing flows.
 A named onboarding policy lets the same scheduler discover new HTML Sources
 and enroll those approved for monitoring.
-A running Firefox polls the PostgreSQL queue through the API,
+Docker Headless Firefox polls the PostgreSQL queue through the API,
 opens an inactive container tab, runs the pinned SelectorTree definitions and
 uploads a sanitized rendered DOM to MinIO. The Burbot API and Prefect worker
 require no browser installation.
@@ -66,7 +66,7 @@ docker compose run --rm --no-deps initialize alembic upgrade head
 docker compose up -d --no-deps --force-recreate bot worker
 ```
 
-Register a trusted Firefox Agent once per profile. These commands use `jq`.
+Register a trusted Docker Firefox worker if the installation needs a new worker token.
 Keep the returned token private.
 
 ```bash
@@ -76,25 +76,15 @@ printf '\n'
 curl -fsS "$monitoring_api/monitoring/agents/register" \
   -H "Authorization: Bearer $monitoring_token" \
   -H 'Content-Type: application/json' \
-  --data '{"name":"Local Firefox","trusted":true}' | jq
+  --data '{"name":"Docker Headless Firefox","trusted":true,"capabilities":["monitoring.jobs"]}' | jq
 ```
 
-From the Firefox extension checkout, start a local build in Firefox 140 or later.
-
-```bash
-npm install --no-package-lock
-npm start
-```
-
-In the extension options, choose **Source monitoring → Trusted local**, enter
-`http://127.0.0.1:8000` as the backend origin, `http://127.0.0.1:9000` as
-the MinIO origin, and the returned `agentToken`. Enable monitoring and grant
-Firefox's requested permissions. Use your configured origins if the ports
-differ. Keep that Firefox instance running for the one-minute polls.
+In Compose, set `BURBOT_MONITORING_AGENT_MODE=trusted` and configure the issued
+worker token, API origin, and upload origin as in the headless deployment below.
 
 Strict is the default mode. To return to it, set `"mode":"strict"` in
-`MONITORING_ONBOARDING_CONFIG`, recreate the API and worker, and choose
-**Strict** in Firefox. Strict enrollment and agent scopes use the existing
+`MONITORING_ONBOARDING_CONFIG`, recreate the API and worker, and set
+`BURBOT_MONITORING_AGENT_MODE=strict` in the headless service. Strict enrollment and agent scopes use the existing
 approval workflow. Verified trusted uploads continue through processing.
 
 ### Run the headless Firefox agent
@@ -108,7 +98,7 @@ git submodule update --init --recursive
 docker compose up -d bot worker
 ```
 
-Register a Browser Agent using the monitoring operator API. In strict mode,
+Register a Browser Agent with `capabilities: ["monitoring.jobs"]` using the monitoring operator API. In strict mode,
 assign the approved Source IDs to that agent. Use the registration response's
 `agentToken` for `BURBOT_MONITORING_AGENT_TOKEN`. Compose passes the token as
 a secret to Firefox's startup configuration. Keep the token in a protected
@@ -146,6 +136,20 @@ The backend setting `BURBOT_MONITORING_SNAPSHOT_MODE` selects `minimal` or
 `full`. Recreate the API when changing the policy. The Firefox image reads
 the policy and resource limits from each claimed job.
 
+### Upgrade existing agents
+
+Apply Alembic revision `m107_monitoring_agent_caps` before restarting the API and
+worker. The migration keeps each legacy agent's token and enabled state and
+assigns `monitoring.jobs`. The current headless worker can keep its existing
+token and Source grants. Revoked tokens remain revoked. Review enabled legacy
+tokens in your deployment and revoke unused worker credentials through the
+operator API.
+
+The operator can register a desktop viewer with `capabilities: ["snapshot.open"]`
+and the approved Source IDs. Configure its new token in Firefox Options.
+Existing captures remain available through Studio after the viewer connects.
+[Snapshot Viewer setup](snapshot-bridge.md)
+
 ### Test both Firefox builds
 
 The disposable integration stack requires Docker Compose 2.24.4 or later and
@@ -155,15 +159,22 @@ OpenSSL. It uses temporary HTTPS origins, PostgreSQL and MinIO.
 python3 tests/monitoring_browser/run.py
 ```
 
-For desktop parity and snapshot replay, build the interactive extension with the
+For viewer authorization and snapshot replay, build the interactive extension with the
 same submodule commit. Supply desktop Firefox 162.0b3, geckodriver 0.37.1, and
-NSS `certutil`. Run under a display or install Xvfb for the desktop check.
+NSS `certutil`. Use a display or Xvfb for the desktop check. Set
+`BURBOT_TEST_DESKTOP_HEADLESS=1` to test the desktop add-on in headless mode.
+Pass `--studio /path/to/burbot-fe` with its dependencies installed to exercise
+Studio's **Open snapshot** button against the disposable stack.
 
 ```sh
 BURBOT_TEST_FIREFOX_BIN=/path/to/firefox \
 BURBOT_TEST_GECKODRIVER_BIN=/path/to/geckodriver \
-python3 tests/monitoring_browser/run.py --extension ../extension
+python3 tests/monitoring_browser/run.py --extension ../extension --studio ../burbot-fe
 ```
+
+For GitHub Actions, dispatch **Firefox monitoring integration** with the matching
+`extension_ref` and `studio_ref` revisions to run this combined test. Dispatch
+without these inputs to run the Docker worker test.
 
 ### Verify a trusted installation
 
@@ -349,7 +360,7 @@ whose deployments still use the original interval and shared queue.
 
 2. Populate `origins` and the authorized `agentIds` for the named policy.
    Use an existing agent or register one via `POST /monitoring/agents/register`
-   with `{"name":"monitoring-firefox","sourceIds":[]}`. Save the issued token
+   with `{"name":"monitoring-firefox","sourceIds":[],"capabilities":["monitoring.jobs"]}`. Save the issued token
    privately and configure Firefox. After editing `.env`, apply the policy with
    `docker compose up -d --no-deps --force-recreate bot worker`.
 
@@ -619,13 +630,10 @@ separately before using the bulk onboarding API.
    or `{"additionalOrigins":["https://assets.example.org"]}` for approved
    redirect or dependency origins.
 3. Send `POST /monitoring/agents/register` with the same operator credential and
-   `{"name":"My Firefox","sourceIds":[15]}`. Save the returned `agentToken`
-   when issued. Issue a separate token for each Firefox profile and grant the
-   IDs it can read. The backend stores token digests.
-4. In the Firefox extension's **Source monitoring** options, enter the API
-   origin, public S3 origin, issued agent token and approved HTTPS origins.
-   Enable monitoring and grant the Firefox permissions. Firefox must support
-   contextual identities and the profile must have containers enabled.
+   `{"name":"Docker Headless Firefox","sourceIds":[15],"capabilities":["monitoring.jobs"]}`.
+   Save the returned `agentToken` when issued. The backend stores token digests.
+4. Configure the headless Firefox service with the API origin, public S3
+   origin, issued worker token, and approved HTTPS origins.
 5. Wait for the next schedule or send
    `POST /monitoring/sources/{sourceId}/jobs` as operator. Inspect the
    paginated `GET /monitoring/sources/{sourceId}/history` response and Prefect UI.
@@ -637,6 +645,10 @@ withdraw permission to acquire a Source, send `{"enabled":false}` to its approva
 endpoint.
 
 ## Queue and upload protocol
+
+The worker heartbeat and every job lifecycle route require `monitoring.jobs`.
+A valid token for the other role gets HTTP 403. An invalid or revoked token
+gets HTTP 401. Trusted enrollment governs Source access.
 
 | Agent request | Result |
 | --- | --- |
@@ -761,8 +773,8 @@ resource limit accepts 1–64 MiB, up to the total. The rendered document
 has a 16 MiB cap. During archive preparation CSS and SVG have a 2 MiB cap
 per resource. Each manifest tracks up to 512 resource URLs.
 
-Apply migration m106 and deploy the updated API, worker and Firefox
-extension before enabling full. Studio displays the recorded archive status
+Apply Alembic head and deploy the updated API and headless Firefox worker before
+enabling full. Studio displays the recorded archive status
 and counts for the selected check. For Compose, recreate the services
 with `docker compose up -d --no-deps --force-recreate bot worker`.
 For a standalone deployment, restart the services with the updated environment.

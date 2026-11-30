@@ -67,7 +67,9 @@ async def register(domain, origin, *, source_type="HTML"):
 
 async def trusted_agent(client):
     response = await client.post(
-        "/monitoring/agents/register", headers=OPERATOR, json={"name": "Firefox", "trusted": True}
+        "/monitoring/agents/register",
+        headers=OPERATOR,
+        json={"name": "Firefox", "trusted": True, "capabilities": ["monitoring.jobs"]},
     )
     assert response.status_code == 201, response.text
     token = response.json()
@@ -212,7 +214,7 @@ async def test_failed_first_capture_retries_and_mode_is_opt_in(domain, client, m
     response = await client.post(
         "/monitoring/agents/register",
         headers=OPERATOR,
-        json={"name": "Scoped agent", "sourceIds": [row.id]},
+        json={"name": "Scoped agent", "sourceIds": [row.id], "capabilities": ["monitoring.jobs"]},
     )
     assert response.status_code == 422
     async with domain.factory.begin() as session:

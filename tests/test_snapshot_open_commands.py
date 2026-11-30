@@ -64,6 +64,10 @@ async def claim(client, auth, expected=200):
     return response.json() if expected != 204 else None
 
 
+async def viewer(client, *source_ids):
+    return await agent(client, *source_ids, capability="snapshot.open")
+
+
 async def open_command(client, body, expected=200, *, headers=OPERATOR):
     response = await client.post(COMMANDS, json=body, headers=headers)
     assert response.status_code == expected, response.text
@@ -73,7 +77,8 @@ async def open_command(client, body, expected=200, *, headers=OPERATOR):
 
 async def test_visual_archive_is_separate_and_never_replaces_evidence(domain, client, minio):
     owner = await source(domain, client)
-    credentials, agent_id = await agent(client, owner.id)
+    credentials, _ = await agent(client, owner.id)
+    viewing, viewer_id = await viewer(client, owner.id)
     evidence = b"<p>Captured evidence</p>"
     visual = b"<style>p{color:blue}</style><p>Captured evidence</p>"
 
@@ -117,35 +122,35 @@ async def test_visual_archive_is_separate_and_never_replaces_evidence(domain, cl
         f"/monitoring/sources/{owner.id}/snapshots/{snapshot_id}/download", headers=OPERATOR
     )
     assert download.content == evidence
-    await claim(client, credentials, 204)
+    await claim(client, viewing, 204)
     command = await open_command(
         client,
         {
             "requestId": str(uuid4()),
             "sourceId": owner.id,
             "snapshotId": snapshot_id,
-            "targetAgentId": agent_id,
+            "targetAgentId": viewer_id,
         },
     )
-    await claim(client, credentials)
+    await claim(client, viewing)
     path = f"{AGENT}/{command['commandId']}/artifact"
-    requested = {**credentials, "X-Burbot-Snapshot-Accept": VISUAL_ARCHIVE_VERSION}
+    requested = {**viewing, "X-Burbot-Snapshot-Accept": VISUAL_ARCHIVE_VERSION}
     saved = await client.get(path, headers=requested)
     assert saved.status_code == 200, saved.text
     assert saved.content == visual
     assert saved.headers["X-Burbot-Snapshot-Format"] == VISUAL_ARCHIVE_VERSION
     assert saved.headers["X-Burbot-Snapshot-SHA256"] == sha256(visual).hexdigest()
-    default = await client.get(path, headers=credentials)
+    default = await client.get(path, headers=viewing)
     assert default.content == evidence
     assert "X-Burbot-Snapshot-Format" not in default.headers
 
 
 async def test_agent_selection_authorization_and_single_delivery(domain, client, minio):
     source_id, body, key = await fixture_snapshot(domain, client, minio)
-    first, first_id = await agent(client, source_id)
-    second, second_id = await agent(client, source_id)
+    first, first_id = await viewer(client, source_id)
+    second, second_id = await viewer(client, source_id)
     foreign = await source(domain, client)
-    denied, denied_id = await agent(client, foreign.id)
+    denied, denied_id = await viewer(client, foreign.id)
     path = f"/monitoring/sources/{source_id}/snapshot-agents"
     assert (await client.get(path, headers=first)).status_code == 401
     assert (await open_command(client, body, 401, headers=first))["detail"][
@@ -166,9 +171,9 @@ async def test_agent_selection_authorization_and_single_delivery(domain, client,
     assert {row["agentId"] for row in choices} == {first_id, second_id}
     assert all(set(row) == {"agentId", "name"} for row in choices)
     assert (await open_command(client, body, 409))["detail"]["code"] == "SNAPSHOT_AGENT_REQUIRED"
-    assert (await open_command(client, {**body, "targetAgentId": denied_id}, 409))["detail"][
+    assert (await open_command(client, {**body, "targetAgentId": denied_id}, 403))["detail"][
         "code"
-    ] == "SNAPSHOT_AGENT_OFFLINE"
+    ] == "SNAPSHOT_SOURCE_FORBIDDEN"
 
     targeted = {**body, "targetAgentId": first_id}
     one, two = await asyncio.gather(open_command(client, targeted), open_command(client, targeted))
@@ -222,7 +227,7 @@ async def test_agent_selection_authorization_and_single_delivery(domain, client,
 
 async def test_expiry_scope_revocation_and_offline_presence(domain, client, minio):
     source_id, body, _ = await fixture_snapshot(domain, client, minio)
-    headers, agent_id = await agent(client, source_id)
+    headers, agent_id = await viewer(client, source_id)
     await claim(client, headers, 204)
     opened = await open_command(client, body)
     assert opened["targetAgentId"] == agent_id
@@ -275,7 +280,7 @@ async def test_expiry_scope_revocation_and_offline_presence(domain, client, mini
 )
 async def test_bad_storage_artifact_and_failed_ack(domain, client, minio, options, status, code):
     source_id, body, _ = await fixture_snapshot(domain, client, minio, **options)
-    headers, _ = await agent(client, source_id)
+    headers, _ = await viewer(client, source_id)
     await claim(client, headers, 204)
     await open_command(client, body)
     command_id = (await claim(client, headers))["commandId"]
@@ -298,10 +303,11 @@ async def test_command_carries_the_historical_selector_and_diagnostics(domain, c
     slot = domain.slot(obj, "name")
     etag = await add_tree(client, domain, row.id, slot, spec)
     credentials, _ = await agent(client, row.id)
+    viewing, _ = await viewer(client, row.id)
     capture = await monitor(client, domain, credentials, row.id, b'<h1 id="archive">Archived</h1>')
     historical = capture["fields"][0]
     updated = await change_locator(client, historical["selectorUuid"], etag, "#updated")
-    await claim(client, credentials, 204)
+    await claim(client, viewing, 204)
     context = {
         "extractionRunId": capture["extractionRunId"],
         "selectorUuid": historical["selectorUuid"],
@@ -318,7 +324,7 @@ async def test_command_carries_the_historical_selector_and_diagnostics(domain, c
         "code"
     ] == "SNAPSHOT_SELECTOR_CONTEXT_INVALID"
     await open_command(client, body)
-    got = await claim(client, credentials)
+    got = await claim(client, viewing)
     assert got["selectorContext"] == context
     assert got["selector"]["version"]["uuid"] == historical["selectorVersionUuid"]
     assert got["selector"]["version"]["status"] == "superseded"

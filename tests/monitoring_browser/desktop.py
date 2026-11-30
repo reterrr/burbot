@@ -12,8 +12,11 @@ import signal
 import socket
 import socketserver
 import subprocess
+import sys
 import threading
 import zipfile
+from urllib.error import URLError
+from urllib.request import urlopen
 from uuid import uuid4
 
 from run import eventually, run
@@ -118,7 +121,7 @@ class WebDriver:
 
 
 @contextlib.contextmanager
-def open_firefox(directory, extension, fixture_port, token):
+def open_firefox(directory, extension, fixture_port, agents):
     firefox = os.getenv("BURBOT_TEST_FIREFOX_BIN") or shutil.which("firefox")
     geckodriver = os.getenv("BURBOT_TEST_GECKODRIVER_BIN") or shutil.which("geckodriver")
     assert firefox and geckodriver, "Supply Firefox and geckodriver for the desktop test"
@@ -151,7 +154,8 @@ def open_firefox(directory, extension, fixture_port, token):
         env["XDG_CACHE_HOME"] = str(directory / "cache")
         env["XDG_CONFIG_HOME"] = str(directory / "config")
         env["XDG_DATA_HOME"] = str(directory / "data")
-        if not env.get("DISPLAY"):
+        headless = env.get("BURBOT_TEST_DESKTOP_HEADLESS") == "1"
+        if not headless and not env.get("DISPLAY"):
             xvfb = os.getenv("BURBOT_TEST_XVFB_BIN") or shutil.which("Xvfb")
             assert xvfb, "Run desktop verification under a display or install Xvfb"
             display = subprocess.Popen(
@@ -194,6 +198,7 @@ def open_firefox(directory, extension, fixture_port, token):
                     "alwaysMatch": {
                         "moz:firefoxOptions": {
                             "binary": firefox,
+                            "args": ["-headless"] if headless else [],
                             "profile": base64.b64encode(profile_archive.getvalue()).decode(),
                             "prefs": {
                                 "privacy.userContext.enabled": True,
@@ -209,7 +214,7 @@ def open_firefox(directory, extension, fixture_port, token):
         )
         browser.session = session["sessionId"]
         stack.callback(browser.command, "", method="DELETE")
-        assert session["capabilities"]["moz:headless"] is False
+        assert session["capabilities"]["moz:headless"] is headless
         addon = browser.command(
             "/moz/addon/install",
             {
@@ -219,74 +224,151 @@ def open_firefox(directory, extension, fixture_port, token):
         )
         browser.command("/moz/context", {"context": "chrome"})
         hostname = browser.script(
-            """
-            const { ExtensionPermissions } = ChromeUtils.importESModule(
-              "resource://gre/modules/ExtensionPermissions.sys.mjs");
-            const policy = WebExtensionPolicy.getByID(arguments[0]);
-            await ExtensionPermissions.add(policy.id, {
-              permissions: [
-                "cookies", "webRequest", "webRequestBlocking", "webRequestFilterResponse",
-              ],
-              origins: ["http://*/*", "https://*/*"],
-            }, policy.extension);
-            return policy.mozExtensionHostname;
-        """,
+            "return WebExtensionPolicy.getByID(arguments[0]).mozExtensionHostname;",
             addon,
         )
         browser.command("/moz/context", {"context": "content"})
         browser.command("/url", {"url": f"moz-extension://{hostname}/options.html"})
         eventually(
-            lambda: browser.script(
-                "return document.body.textContent.includes('Source monitoring');"
-            ),
-            "desktop Source monitoring Options",
+            lambda: browser.script("return document.body.textContent.includes('Snapshot Viewer');"),
+            "desktop Snapshot Viewer Options",
             seconds=15,
         )
         browser.script(
-            "await browser.storage.local.set({burbotMonitoringSettings: arguments[0]});",
+            "await browser.storage.local.set(arguments[0]);",
             {
-                "enabled": True,
-                "mode": "strict",
-                "apiOrigin": "https://burbot-api.test",
-                "storageOrigin": "https://burbot-storage.test",
-                "allowedOrigins": ["https://example.org"],
-                "agentToken": token,
+                "burbotSnapshotViewerSettings": {
+                    "enabled": True,
+                    "apiOrigin": "https://burbot-api.test",
+                    "viewerToken": agents["desktop"]["agentToken"],
+                },
+                # Simulate upgrading a desktop profile that previously ran jobs.
+                "burbotMonitoringSettings": {
+                    "enabled": True,
+                    "apiOrigin": "https://burbot-api.test",
+                    "storageOrigin": "https://burbot-storage.test",
+                    "allowedOrigins": ["https://example.org"],
+                    "agentToken": agents["headless"]["agentToken"],
+                },
             },
         )
         yield browser
 
 
-def check_desktop(stack, directory, extension, agent, source_id, full_job, full):
+@contextlib.contextmanager
+def open_studio(stack, directory, studio):
+    api = stack.call("port", "bot", "8000", stdout=subprocess.PIPE).stdout.strip()
+    api_host, _, api_port = api.rpartition(":")
+    assert api_host == "127.0.0.1" and api_port.isdecimal() and int(api_port) > 0, (
+        f"Expected a loopback port for the Studio fixture API, got {api!r}"
+    )
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    with (directory / "studio.log").open("w+") as log:
+        process = subprocess.Popen(
+            ["npm", "run", "dev", "--", "--port", str(port), "--strictPort"],
+            cwd=studio,
+            env={
+                **os.environ,
+                "BURBOT_API_TARGET": "http://" + api,
+                "MONITORING_ADMIN_TOKEN": stack.env["MONITORING_ADMIN_TOKEN"],
+            },
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        origin = f"http://127.0.0.1:{port}"
+
+        def ready():
+            if process.poll() is not None:
+                log.seek(0)
+                raise RuntimeError(log.read())
+            try:
+                with urlopen(origin, timeout=1) as response:
+                    return response.status == 200
+            except URLError:
+                return False
+
+        try:
+            eventually(ready, "Studio Vite server", seconds=20)
+            yield origin
+        except Exception:
+            log.seek(0)
+            print(
+                log.read().replace(stack.env["MONITORING_ADMIN_TOKEN"], "<operator token>"),
+                file=sys.stderr,
+            )
+            raise
+        finally:
+            stop(process, group=True)
+
+
+def check_desktop(stack, directory, extension, studio, agents, source_id, full_job, full):
     port = int(
         stack.call("port", "fixture", "443", stdout=subprocess.PIPE).stdout.rsplit(":", 1)[1]
     )
-    desktop_job = stack.enqueue(source_id)
-    with open_firefox(directory, extension, port, agent["agentToken"]) as browser:
-        desktop = stack.capture(desktop_job, "full")
-        assert desktop["capture"] == full["capture"], "Desktop and headless capture differ"
-        print(
-            "Desktop Firefox matched values, selector diagnostics, sanitized DOM and hashes",
-            flush=True,
+    viewer_id = agents["desktop"]["agentId"]
+    with (
+        contextlib.ExitStack() as context,
+        open_firefox(directory, extension, port, agents) as browser,
+    ):
+        eventually(
+            lambda: (
+                [
+                    choice["agentId"]
+                    for choice in stack.api("GET", f"sources/{source_id}/snapshot-agents")
+                ]
+                == [viewer_id]
+            ),
+            "desktop-only viewer presence",
         )
-        command = stack.api(
-            "POST",
-            "snapshots/open-commands",
-            {
-                "requestId": str(uuid4()),
-                "sourceId": source_id,
-                "snapshotId": full["snapshotId"],
-                "checkId": full_job,
-                "targetAgentId": agent["agentId"],
-            },
+        assert not browser.script(
+            "return (await browser.alarms.getAll()).some(a => a.name === 'burbot-monitoring');"
         )
-        command_path = f"snapshots/open-commands/{command['commandId']}"
+        if studio:
+            origin = context.enter_context(open_studio(stack, directory, studio))
+            browser.command("/url", {"url": f"{origin}/#/monitoring/sources/{source_id}"})
+            eventually(
+                lambda: browser.script(
+                    """
+                    const button = [...document.querySelectorAll('button')].find(
+                      item => item.getAttribute('aria-label') === 'Open snapshot #' + arguments[0]);
+                    if (!button || button.disabled) return false;
+                    button.click();
+                    return true;
+                    """,
+                    full["snapshotId"],
+                ),
+                "Studio Open Snapshot button",
+                seconds=20,
+            )
+            eventually(
+                lambda: browser.script(
+                    "return document.body.textContent.includes('Opened in Firefox');"
+                ),
+                "Studio acknowledgement",
+            )
+        else:
+            command = stack.api(
+                "POST",
+                "snapshots/open-commands",
+                {
+                    "requestId": str(uuid4()),
+                    "sourceId": source_id,
+                    "snapshotId": full["snapshotId"],
+                    "checkId": full_job,
+                    "targetAgentId": viewer_id,
+                },
+            )
+            command_path = f"snapshots/open-commands/{command['commandId']}"
 
-        def opened():
-            state = stack.api("GET", command_path)
-            assert state["state"] not in {"failed", "expired"}, state
-            return state["state"] == "opened"
+            def opened():
+                state = stack.api("GET", command_path)
+                assert state["state"] not in {"failed", "expired"}, state
+                return state["state"] == "opened"
 
-        eventually(opened, "desktop snapshot command acknowledgment")
+            eventually(opened, "desktop snapshot command acknowledgment")
 
         def replay():
             for handle in browser.command("/window/handles"):
@@ -319,4 +401,12 @@ def check_desktop(stack, directory, extension, agent, source_id, full_job, full)
         print(
             "Desktop Firefox replayed MinIO's headless archive in an isolated native tab",
             flush=True,
+        )
+        worker_job = stack.enqueue(source_id)
+        stack.wait_state(worker_job, "uploaded")
+        assert stack.backend("state", worker_job)["agentId"] == agents["headless"]["agentId"]
+        stack.capture(worker_job, "full")
+        logs = stack.call("logs", "bot", stdout=subprocess.PIPE).stdout
+        assert not any(
+            "/monitoring/" in line and "401 Unauthorized" in line for line in logs.splitlines()
         )

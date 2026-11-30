@@ -181,7 +181,10 @@ class MonitoringQueue:
             raise MonitoringError(422, "SOURCE_APPROVAL_REQUIRED")
         token = new_token()
         agent = MonitoringAgent(
-            name=request.name, token_digest=token_digest(token), trusted=request.trusted
+            name=request.name,
+            token_digest=token_digest(token),
+            trusted=request.trusted,
+            capabilities=list(request.capabilities),
         )
         self.session.add(agent)
         await self.session.flush()
@@ -194,6 +197,7 @@ class MonitoringQueue:
         return {
             "agentId": agent.id,
             "agentToken": token,
+            "capabilities": agent.capabilities,
             "sourceIds": sorted(ids),
             **({"trusted": True} if agent.trusted else {}),
         }
@@ -310,7 +314,9 @@ class MonitoringQueue:
             "name": agent.name,
             "enabled": agent.enabled,
             "trusted": agent.trusted,
+            "capabilities": agent.capabilities,
             "lastSeenAt": agent.last_seen_at,
+            "snapshotSeenAt": agent.snapshot_seen_at,
             "connected": bool(
                 agent.enabled
                 and agent.last_seen_at

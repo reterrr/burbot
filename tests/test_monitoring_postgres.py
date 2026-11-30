@@ -130,11 +130,11 @@ async def source(domain, client, *, enabled=True, state="ACTIVE"):
     return row
 
 
-async def agent(client, *source_ids):
+async def agent(client, *source_ids, capability="monitoring.jobs"):
     response = await client.post(
         "/monitoring/agents/register",
         headers=OPERATOR,
-        json={"name": "Test agent", "sourceIds": source_ids},
+        json={"name": "Test agent", "sourceIds": source_ids, "capabilities": [capability]},
     )
     assert response.status_code == 201, response.text
     assert response.headers["cache-control"] == "no-store"

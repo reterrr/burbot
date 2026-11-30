@@ -207,6 +207,7 @@ def test_stack(stack, config, directory):
     stack.wait_api()
     seed = stack.backend("seed")
     ids, agents = seed["sources"], seed["agents"]
+    assert stack.backend("roles", body=agents)
     agent = agents["headless"]
     stack.env["BURBOT_MONITORING_AGENT_TOKEN"] = agent["agentToken"]
     first_job = stack.enqueue(ids["fixture"])
@@ -234,6 +235,20 @@ def test_stack(stack, config, directory):
         "Verified the MinIO archive's CSS, fonts, PNG, SVG and missing resources",
         flush=True,
     )
+
+    if config.extension:
+        from desktop import check_desktop
+
+        check_desktop(
+            stack,
+            directory,
+            config.extension,
+            config.studio,
+            agents,
+            ids["fixture"],
+            full_job,
+            full,
+        )
 
     restart_job = stack.enqueue(ids["retry"])
     leased = stack.wait_state(restart_job, "capturing")
@@ -296,14 +311,6 @@ def test_stack(stack, config, directory):
     assert "denied.example.org /redirect-target" not in logs
     print("Firefox denied the unapproved origin and unsafe redirect", flush=True)
 
-    if config.extension:
-        from desktop import check_desktop
-
-        stack.call("stop", "monitoring-agent")
-        check_desktop(
-            stack, directory, config.extension, agents["desktop"], ids["fixture"], full_job, full
-        )
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -311,7 +318,14 @@ def main():
     parser.add_argument(
         "--extension", type=Path, help="interactive extension checkout with a built dist"
     )
+    parser.add_argument(
+        "--studio", type=Path, help="optional Burbot Studio checkout with dependencies"
+    )
     config = parser.parse_args()
+    if config.studio:
+        if not config.extension:
+            parser.error("--studio requires --extension")
+        config.studio = config.studio.resolve()
     if config.extension:
         config.extension = config.extension.resolve()
         assert pin(config.extension) == pin(ROOT), "Both Firefox builds need the same shared commit"

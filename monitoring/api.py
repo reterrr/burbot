@@ -15,6 +15,7 @@ from starlette.background import BackgroundTask
 
 from extraction.schemas.common import utc_now
 from monitoring.attention import AttentionIssue, AttentionSort, attention_sources
+from monitoring.capabilities import AgentCapability
 from monitoring.contracts import (
     MAX_BYTES,
     MAX_VISUAL_ARCHIVE_BYTES,
@@ -62,11 +63,8 @@ from monitoring.snapshot_commands import (
     claim_command,
     command_archive_object,
     command_artifact,
-    command_row,
+    command_status,
     create_command,
-)
-from monitoring.snapshot_commands import (
-    response as snapshot_command_response,
 )
 from monitoring.snapshot_config import MAX_MANIFEST_BYTES
 from monitoring.snapshots import (
@@ -231,13 +229,25 @@ async def open_snapshot(request: OpenSnapshotRequest, session: Session):
 )
 async def snapshot_command(command_id: UUID, session: Session):
     async with session.begin():
-        return snapshot_command_response(await command_row(session, command_id))
+        return await command_status(session, command_id)
+
+
+async def authenticate_viewer(session, credentials, *, lock=True):
+    return await authenticate_agent(
+        session, token(credentials), AgentCapability.SNAPSHOT_OPEN, lock=lock
+    )
+
+
+@bridge_routes.get(AGENT_COMMANDS + "/viewer", response_model=SnapshotAgentChoice)
+async def snapshot_viewer(session: Session, credentials: Credentials):
+    viewer = await authenticate_viewer(session, credentials, lock=False)
+    return SnapshotAgentChoice(agent_id=viewer.id, name=viewer.name)
 
 
 @bridge_routes.post(AGENT_COMMANDS + "/claim", response_model=ClaimedSnapshotCommand)
 async def claim_snapshot_command(session: Session, credentials: Credentials):
     async with session.begin():
-        agent = await authenticate_agent(session, token(credentials))
+        agent = await authenticate_viewer(session, credentials)
         command = await claim_command(session, agent)
     return command if command is not None else Response(status_code=204)
 
@@ -250,7 +260,7 @@ async def snapshot_command_artifact(
     archive_format: Annotated[str | None, Header(alias="X-Burbot-Snapshot-Accept")] = None,
 ):
     async with session.begin():
-        agent = await authenticate_agent(session, token(credentials), lock=False)
+        agent = await authenticate_viewer(session, credentials, lock=False)
         file, digest, expires_at, visual = await command_artifact(
             session, agent, command_id, prefer_visual=archive_format == VISUAL_ARCHIVE_VERSION
         )
@@ -276,7 +286,7 @@ async def snapshot_command_artifact(
 
 async def archive_response(session, credentials, command_id, digest=None):
     async with session.begin():
-        agent = await authenticate_agent(session, token(credentials), lock=False)
+        agent = await authenticate_viewer(session, credentials, lock=False)
         key, size, checksum, expires = await command_archive_object(
             session, agent, command_id, digest
         )
@@ -314,7 +324,7 @@ async def ack_snapshot_command(
     command_id: UUID, request: SnapshotCommandAck, session: Session, credentials: Credentials
 ):
     async with session.begin():
-        agent = await authenticate_agent(session, token(credentials))
+        agent = await authenticate_viewer(session, credentials)
         return await acknowledge_command(session, agent, command_id, request)
 
 
@@ -574,7 +584,9 @@ async def agent_operation(
     # Authentication, ownership, lease validation and mutation share one transaction.
     try:
         async with session.begin():
-            agent = await authenticate_agent(session, token(credentials))
+            agent = await authenticate_agent(
+                session, token(credentials), AgentCapability.MONITORING_JOBS
+            )
             queue = MonitoringQueue(session)
             seen = queue.seen(agent)
             if action == "seen":

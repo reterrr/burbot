@@ -7,6 +7,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from extraction.schemas.common import utc_now
+from monitoring.capabilities import AgentCapability
 from monitoring.models import MonitoringAgent, MonitoringAgentSource, MonitoringSource
 from monitoring.security import MonitoringError, check_origin, origin, trusted_origin
 from sources.schemas.enums import SourceState, SourceType
@@ -48,7 +49,10 @@ def approval_matches():
 
 
 def authorized_agent(*, since=None, mode="strict"):
-    query = select(MonitoringAgent.id).where(MonitoringAgent.enabled.is_(True))
+    query = select(MonitoringAgent.id).where(
+        MonitoringAgent.enabled.is_(True),
+        MonitoringAgent.capabilities.contains([AgentCapability.MONITORING_JOBS]),
+    )
     if mode == "trusted":
         query = query.where(MonitoringAgent.trusted.is_(True))
     else:

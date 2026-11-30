@@ -14,13 +14,79 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      extension_ref:
+        description: Firefox extension revision for the desktop test
+        type: string
+      studio_ref:
+        description: Studio revision for the desktop test
+        type: string
 
 jobs:
   headless:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
+          path: burbot
           submodules: recursive
-      - run: python3 tests/monitoring_browser/run.py
+          persist-credentials: false
+      - name: Validate desktop test inputs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          EXTENSION_REF: ${{ inputs.extension_ref }}
+          STUDIO_REF: ${{ inputs.studio_ref }}
+        run: |
+          if [[ -z "$EXTENSION_REF" && -n "$STUDIO_REF" || -n "$EXTENSION_REF" && -z "$STUDIO_REF" ]]; then
+            echo 'Supply both the extension and Studio revisions for the desktop test.'
+            exit 1
+          fi
+      - name: Test Docker Firefox
+        if: inputs.extension_ref == ''
+        working-directory: burbot
+        run: python3 tests/monitoring_browser/run.py
+      - uses: actions/checkout@v4
+        if: inputs.extension_ref != ''
+        with:
+          repository: reterrr/extension
+          ref: ${{ inputs.extension_ref }}
+          path: .browser-test/extension
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: inputs.extension_ref != ''
+        with:
+          repository: reterrr/burbot-fe
+          ref: ${{ inputs.studio_ref }}
+          path: .browser-test/studio
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: inputs.extension_ref != ''
+        with:
+          node-version: '24'
+      - name: Build Firefox extension and install Studio dependencies
+        if: inputs.extension_ref != ''
+        run: |
+          npm --prefix .browser-test/extension install --ignore-scripts --no-audit --no-fund
+          npm --prefix .browser-test/extension run build
+          npm --prefix .browser-test/studio ci --no-audit --no-fund
+      - name: Install desktop Firefox and WebDriver
+        if: inputs.extension_ref != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-glib-1-2 libnss3-tools xvfb
+          curl -fsSL --retry 3 https://archive.mozilla.org/pub/devedition/releases/162.0b3/linux-x86_64/en-US/firefox-162.0b3.tar.xz -o "$RUNNER_TEMP/firefox.tar.xz"
+          echo "7a683269ba26c9a4c692c720121cae2b51faa7e55f61f3bde254d8dfb86b9c72  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-linux64.tar.gz -o "$RUNNER_TEMP/geckodriver.tar.gz"
+          tar -xzf "$RUNNER_TEMP/geckodriver.tar.gz" -C "$RUNNER_TEMP" geckodriver
+      - name: Test Docker Firefox, Studio and desktop Firefox together
+        if: inputs.extension_ref != ''
+        working-directory: burbot
+        run: |
+          export BURBOT_TEST_FIREFOX_BIN="$RUNNER_TEMP/firefox/firefox"
+          export BURBOT_TEST_GECKODRIVER_BIN="$RUNNER_TEMP/geckodriver"
+          python3 tests/monitoring_browser/run.py --extension ../.browser-test/extension --studio ../.browser-test/studio
