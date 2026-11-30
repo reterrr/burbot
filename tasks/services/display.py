@@ -4,7 +4,11 @@ from collections import defaultdict
 
 from sqlalchemy import select, text
 
-from business_layer.schemas.models import BusinessEntityFieldVersion, BusinessObjectField
+from business_layer.schemas.models import (
+    BusinessEntityFieldVersion,
+    BusinessEntityVersion,
+    BusinessObjectField,
+)
 from business_layer.services.value_history import temporal_predicates
 from monitoring.business_context import (
     NAME_MATCHES,
@@ -48,7 +52,52 @@ async def workflow_displays(session, workflows):
     }
 
 
-async def enrich_tasks(session, tasks):
+async def public_references(session, refs, contexts, fields, slots, stamp):
+    """Describe exact referenced records. Monitoring observations remain in operator reviews."""
+    ids = defaultdict(set)
+    for ref in refs:
+        ids[ref.reference_type].add(ref.reference_id)
+    labels = {}
+    if source_ids := ids["source"]:
+        for source, name in await session.execute(source_query().where(Source.id.in_(source_ids))):
+            labels["source", source.id] = {"label": name or source.url}
+    if captures := ids["source_snapshot"]:
+        for row in await session.execute(
+            select(SourceSnapshot.id, SourceSnapshot.source_id, SourceSnapshot.fetched_at).where(
+                SourceSnapshot.id.in_(captures)
+            )
+        ):
+            labels["source_snapshot", row.id] = {
+                "capturedAt": row.fetched_at,
+                "sourceId": row.source_id,
+            }
+    if entities := ids["business_entity"]:
+        entity = BusinessEntityVersion
+        for oid, name in await session.execute(
+            select(entity.business_entity_id, entity.label).where(
+                entity.business_entity_id.in_(entities),
+                *temporal_predicates(entity, stamp["at"], stamp["known"]),
+            )
+        ):
+            labels["business_entity", oid] = {"label": name}
+    for slot in slots.values():
+        obj = contexts.get(slot.business_object_id, {})
+        name = " · ".join(
+            filter(
+                None,
+                (fields.get(slot.business_entity_field_id), obj.get("name") or obj.get("code")),
+            )
+        )
+        if name:
+            labels["business_object_field", slot.id] = {"label": name}
+    return {
+        ref.id: labels[ref.reference_type, ref.reference_id]
+        for ref in refs
+        if (ref.reference_type, ref.reference_id) in labels
+    }
+
+
+async def enrich_tasks(session, tasks, *, detailed=False):
     if not tasks:
         return
     workflows = (
@@ -110,9 +159,21 @@ async def enrich_tasks(session, tasks):
         if ids
         else {}
     )
+    details = (
+        await public_references(session, refs, contexts, labels, slots, stamp) if detailed else {}
+    )
     for t in tasks:
         t.display = {
             **displays[t.workflow_id],
+            **(
+                {
+                    "referenceDisplays": {
+                        r.id: details[r.id] for r in t.references if r.id in details
+                    }
+                }
+                if detailed
+                else {}
+            ),
             "objects": [contexts[i] for i in sorted(objects[t.id]) if i in contexts],
             "fields": [{"id": i, "name": labels.get(i)} for i in sorted(fields[t.id])],
         }

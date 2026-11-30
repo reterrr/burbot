@@ -136,6 +136,12 @@ async def test_arleg_shared_evidence_paths_and_task_decision(domain, client, min
     assert details["display"]["objects"][0]["id"] == operator.id
     assert details["display"]["fields"][0]["name"] == "Obszar"
     assert details["display"]["source"]["url"] == src.url
+    snapshot_ref = next(
+        r for r in details["references"] if r["reference_type"] == "source_snapshot"
+    )
+    recorded = details["display"]["referenceDisplays"][str(snapshot_ref["id"])]
+    assert recorded["sourceId"] == src.id and recorded["capturedAt"]
+    assert now["sourceSnapshotId"] == snapshot_ref["reference_id"]
     grouped = (
         await client.get(
             "/monitoring/objects", headers=OPERATOR, params={"search": "BUR-R16", "limit": 1}
@@ -236,6 +242,44 @@ async def test_arleg_shared_evidence_paths_and_task_decision(domain, client, min
         assert first["pathTotal"] == second["pathTotal"] == len(paths)
         assert first["paths"] != second["paths"]
     assert now["jobId"] != previous["jobId"]
+
+    # A manual task can refer to a different source and an older capture.
+    manual = await client.post(
+        f"/tasks/workflows/{wid}/tasks",
+        json={
+            "source_id": src.id,
+            "source_snapshot_id": now["sourceSnapshotId"],
+            "type": "review_business_object",
+            "reason": "manual",
+            "references": [
+                {"role": "context", "reference_type": "source", "reference_id": unrelated.id},
+                {
+                    "role": "context",
+                    "reference_type": "source_snapshot",
+                    "reference_id": previous["sourceSnapshotId"],
+                },
+                {
+                    "role": "target",
+                    "reference_type": "business_entity",
+                    "reference_id": operator.business_entity_id,
+                },
+            ],
+        },
+    )
+    assert manual.status_code == 201, manual.text
+    detail = (await client.get(f"/tasks/{manual.json()['id']}?display=true")).json()
+    labels = detail["display"]["referenceDisplays"]
+    assert {labels[str(r["id"])].get("label") for r in detail["references"]} >= {
+        unrelated.url,
+        "Operator",
+    }
+    historical = next(
+        r
+        for r in detail["references"]
+        if r["reference_type"] == "source_snapshot"
+        and r["reference_id"] == previous["sourceSnapshotId"]
+    )
+    assert labels[str(historical["id"])]["capturedAt"] != detail["display"]["snapshotAt"]
 
 
 async def test_failure_diagnostics_are_scoped_and_safe(domain, client):

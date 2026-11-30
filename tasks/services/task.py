@@ -796,7 +796,7 @@ class TasksService:
         )
 
         if display:
-            await enrich_tasks(self._session, [result])
+            await enrich_tasks(self._session, [result], detailed=True)
         return result
 
     async def list_workflow_tasks(
