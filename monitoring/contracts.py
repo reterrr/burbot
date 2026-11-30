@@ -18,16 +18,16 @@ from monitoring.snapshot_config import (
     MAX_ARCHIVE_DOCUMENT_BYTES,
     MAX_ARCHIVE_ENTRIES,
     MAX_ARCHIVE_RESOURCE_BYTES,
+    MAX_BYTES,
     ArchiveLimits,
     SnapshotMode,
 )
+from monitoring.snapshot_config import MIME_TYPE as MIME_TYPE
 from sources.schemas.api import SourceSnapshotResponse
 
 REPRESENTATION = "rendered_dom"
 REPRESENTATION_VERSION = "firefox-dom-1"
 STRUCTURE_HASH_VERSION = "dom-shape-1"
-MIME_TYPE = "text/html"
-MAX_BYTES = 5 * 1024 * 1024
 VISUAL_ARCHIVE_VERSION = "visual-html-1"
 MAX_VISUAL_ARCHIVE_BYTES = 16 * 1024 * 1024
 MAX_SELECTORS = 64

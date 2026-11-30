@@ -1,0 +1,26 @@
+name: Firefox monitoring integration
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/monitoring-browser.yml'
+      - '.gitmodules'
+      - 'packages/monitoring-agent'
+      - 'docker-compose*.yml'
+      - 'Dockerfile'
+      - 'monitoring/**'
+      - 'migrations/**'
+      - 'tests/monitoring_browser/**'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: python3 tests/monitoring_browser/run.py
