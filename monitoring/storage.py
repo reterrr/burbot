@@ -8,8 +8,8 @@ from functools import lru_cache
 from tempfile import TemporaryFile
 from urllib.parse import urlsplit
 
-from monitoring.contracts import MAX_BYTES, MIME_TYPE
 from monitoring.security import MonitoringError
+from monitoring.snapshot_config import MAX_BYTES, MIME_TYPE
 
 ARCHIVE_MEDIA_TYPE = "application/octet-stream"
 ARCHIVE_CHUNK_BYTES = 256 * 1024

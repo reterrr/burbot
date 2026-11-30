@@ -97,6 +97,74 @@ Strict is the default mode. To return to it, set `"mode":"strict"` in
 **Strict** in Firefox. Strict enrollment and agent scopes use the existing
 approval workflow. Verified trusted uploads continue through processing.
 
+### Run the headless Firefox agent
+
+Clone Burbot with its pinned monitoring source and prepare the existing stack.
+
+```sh
+git clone --recurse-submodules https://github.com/reterrr/burbot.git
+cd burbot
+git submodule update --init --recursive
+docker compose up -d bot worker
+```
+
+Register a Browser Agent using the monitoring operator API. In strict mode,
+assign the approved Source IDs to that agent. Use the registration response's
+`agentToken` for `BURBOT_MONITORING_AGENT_TOKEN`. Compose passes the token as
+a secret to Firefox's startup configuration. Keep the token in a protected
+environment or an untracked `.env` file.
+
+For the default isolated Docker bridge, set `BURBOT_API_ORIGIN` to the
+browser-visible HTTPS API endpoint and set `BURBOT_STORAGE_ORIGIN` to the
+HTTPS origin in `MONITORING_S3_PUBLIC_URL`. If using an internal TLS proxy,
+attach it to the agent's egress network and the backend network. Route the API
+host to `bot:8000` and the S3 host to `minio:9000`. Preserve the signed
+MinIO request's Host, path, query and content length. If the proxy uses a
+private CA, mount the PEM certificate into the agent and set
+`BURBOT_TLS_CA_FILE` to that path.
+
+Set `BURBOT_MONITORING_AGENT_MODE=strict` and
+`BURBOT_MONITORING_ALLOWED_ORIGINS` to the comma-separated approved HTTPS
+website origins. Use `trusted` with a trusted backend enrollment. Then start
+the worker and check its logs.
+
+```sh
+docker compose up -d --build monitoring-agent
+docker compose logs --tail=50 monitoring-agent
+```
+
+On Linux with the stock loopback API and MinIO ports, use the host-network
+override. The agent can reach the existing loopback ports and shares the host
+network namespace. Prefer the isolated bridge for deployment.
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.monitoring-host.yml \
+  up -d --build monitoring-agent
+```
+
+The backend setting `BURBOT_MONITORING_SNAPSHOT_MODE` selects `minimal` or
+`full`. Recreate the API when changing the policy. The Firefox image reads
+the policy and resource limits from each claimed job.
+
+### Test both Firefox builds
+
+The disposable integration stack requires Docker Compose 2.24.4 or later and
+OpenSSL. It uses temporary HTTPS origins, PostgreSQL and MinIO.
+
+```sh
+python3 tests/monitoring_browser/run.py
+```
+
+For desktop parity and snapshot replay, build the interactive extension with the
+same submodule commit. Supply desktop Firefox 162.0b3, geckodriver 0.37.1, and
+NSS `certutil`. Run under a display or install Xvfb for the desktop check.
+
+```sh
+BURBOT_TEST_FIREFOX_BIN=/path/to/firefox \
+BURBOT_TEST_GECKODRIVER_BIN=/path/to/geckodriver \
+python3 tests/monitoring_browser/run.py --extension ../extension
+```
+
 ### Verify a trusted installation
 
 With Firefox polling, use an existing HTML Source ID or register another

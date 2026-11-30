@@ -1,0 +1,8 @@
+# Linux development with the backend and MinIO published on host loopback.
+services:
+  monitoring-agent:
+    network_mode: host
+    networks: !reset []
+    environment:
+      BURBOT_API_ORIGIN: ${BURBOT_API_ORIGIN:-http://127.0.0.1:8000}
+      BURBOT_STORAGE_ORIGIN: ${BURBOT_STORAGE_ORIGIN:-${MONITORING_S3_PUBLIC_URL:-http://127.0.0.1:9000}}

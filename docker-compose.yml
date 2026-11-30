@@ -154,12 +154,49 @@ services:
     command: ["python", "-m", "monitoring.worker"]
     restart: unless-stopped
 
+  monitoring-agent:
+    profiles: [monitoring-agent]
+    image: burbot-monitoring-agent:dev
+    build:
+      context: ./packages/monitoring-agent
+      dockerfile: docker/Dockerfile
+    init: true
+    depends_on:
+      bot:
+        condition: service_started
+      worker:
+        condition: service_started
+    environment:
+      BURBOT_API_ORIGIN: ${BURBOT_API_ORIGIN:-}
+      BURBOT_STORAGE_ORIGIN: ${BURBOT_STORAGE_ORIGIN:-${MONITORING_S3_PUBLIC_URL:-}}
+      BURBOT_MONITORING_AGENT_TOKEN_FILE: /run/secrets/monitoring_agent_token
+      BURBOT_MONITORING_AGENT_MODE: ${BURBOT_MONITORING_AGENT_MODE:-strict}
+      BURBOT_MONITORING_ALLOWED_ORIGINS: ${BURBOT_MONITORING_ALLOWED_ORIGINS:-}
+      BURBOT_MONITORING_ENABLED: ${BURBOT_MONITORING_ENABLED:-true}
+      BURBOT_TLS_CA_FILE: ${BURBOT_TLS_CA_FILE:-}
+    secrets:
+      - monitoring_agent_token
+    networks:
+      - monitoring-agent-egress
+    volumes:
+      - monitoring-agent-profile:/var/lib/burbot/profile
+    shm_size: 256m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+secrets:
+  monitoring_agent_token:
+    environment: BURBOT_MONITORING_AGENT_TOKEN
+
 volumes:
   postgres-data:
   prefect-data:
   bot-cache:
+  monitoring-agent-profile:
 
 networks:
   burbot:
     external: true
     name: burbot
+  monitoring-agent-egress:

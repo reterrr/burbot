@@ -1,0 +1,6 @@
+.git
+.env
+.env.*
+packages/monitoring-agent
+__pycache__
+**/__pycache__

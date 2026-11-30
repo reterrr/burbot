@@ -1,0 +1,3 @@
+[submodule "packages/monitoring-agent"]
+	path = packages/monitoring-agent
+	url = https://github.com/reterrr/burbot-monitoring-agent.git

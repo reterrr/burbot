@@ -10,6 +10,8 @@ from extraction.schemas.selector_tree import PortableModel
 from monitoring.security import MonitoringError
 
 MIB = 1024 * 1024
+MAX_BYTES = 5 * MIB
+MIME_TYPE = "text/html"
 FULL_ARCHIVE_VERSION = "full-resource-1"
 MAX_ARCHIVE_BYTES = 512 * MIB
 MAX_ARCHIVE_RESOURCE_BYTES = 64 * MIB
