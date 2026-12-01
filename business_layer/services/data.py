@@ -504,7 +504,8 @@ class DataService:
         return await self._read_objects(objects, at=at, known_at=known_at)
 
     async def list_objects(
-        self, entity_id: int, *, offset=0, limit=100, include_archived=False, at=None, known_at=None
+        self, entity_id: int, *, offset=0, limit=100, include_archived=False,
+        at=None, known_at=None, search=None,
     ):
         if offset < 0 or not 1 <= limit <= 500:
             raise HTTPException(422, "Invalid pagination")
@@ -513,6 +514,19 @@ class DataService:
         query = select(BusinessObject).where(BusinessObject.business_entity_id == entity_id)
         if not include_archived:
             query = query.where(BusinessObject.archived_at.is_(None))
+        if search:
+            from sqlalchemy import text
+
+            from monitoring.business_context import SEARCH_CTES, times
+
+            names = text(f"""WITH RECURSIVE {SEARCH_CTES} SELECT node FROM named_nodes
+                UNION SELECT b.owner FROM bindings b JOIN sources s ON s.id=b.source_id
+                LEFT JOIN stored_files f ON f.id=s.file_id
+                WHERE strpos(lower(s.url), lower(:search)) > 0
+                   OR strpos(lower(f.original_name), lower(:search)) > 0""").bindparams(
+                search=search, **times(at, known_at)
+            )
+            query = query.where(BusinessObject.id.in_(names))
         objects = list(
             (
                 await self._session.scalars(
@@ -548,25 +562,35 @@ class DataService:
                 .limit(limit)
             )
         ).all()
+        collections = {}
+        value = BusinessObjectFieldValue
+        pointers = [row.id for row in rows if row.collection_id is not None]
+        if pointers:
+            from business_layer.schemas.models.collections import BusinessCollectionItemVersion
+            from business_layer.services.collections import item_value
+
+            item = BusinessCollectionItemVersion
+            versions = await self._session.execute(
+                select(value.id, item)
+                .join(item, item.collection_id == value.collection_id)
+                .where(
+                    value.id.in_(pointers),
+                    item.present.is_(True),
+                    *temporal_predicates(
+                        item, at or value.valid_from, known_at or value.transaction_from
+                    ),
+                )
+                .order_by(value.id, item.position)
+            )
+            for pointer, entry in versions:
+                collections.setdefault(pointer, []).append(item_value(entry))
         return [
             BusinessObjectFieldValueRead(
                 id=row.id,
                 business_object_field_id=row.business_object_field_id,
                 validated_against_field_version_id=row.validated_against_field_version_id,
-                value=(
-                    [
-                        item["value"]
-                        for item in (
-                            await self.collections.get_collection(
-                                row.collection_id,
-                                at=at or row.valid_from,
-                                known_at=known_at or row.transaction_from,
-                            )
-                        )["items"]
-                    ]
-                    if row.collection_id is not None
-                    else row.value_json
-                ),
+                value=(collections.get(row.id, [])
+                       if row.collection_id is not None else row.value_json),
                 collection_id=row.collection_id,
                 valid_from=row.valid_from,
                 valid_to=row.valid_to,

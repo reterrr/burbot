@@ -901,7 +901,14 @@ async def run_fixture(*command, cwd, data=None, env=None):
     return output
 
 
-async def verify_live_studio(app, studio, case):
+async def verify_live_studio(
+    app,
+    studio,
+    case,
+    *,
+    spec="selector-monitoring.spec.mjs",
+    variable="BURBOT_SELECTOR_REVIEW_CASE",
+):
     from uvicorn import Config, Server
 
     server = Server(Config(app, log_level="error"))
@@ -920,12 +927,12 @@ async def verify_live_studio(app, studio, case):
                 "node",
                 "node_modules/@playwright/test/cli.js",
                 "test",
-                "selector-monitoring.spec.mjs",
+                spec,
                 cwd=studio,
                 env={
                     **os.environ,
                     "BURBOT_API_TARGET": f"http://127.0.0.1:{port}",
-                    "BURBOT_SELECTOR_REVIEW_CASE": json.dumps(case),
+                    variable: json.dumps(case),
                 },
             )
         finally:

@@ -33,7 +33,7 @@ from sources.schemas.api import SourceResponse
 from sources.schemas.models import Source, StoredFile
 
 Type = Sema.Type
-NAME_KEYS = ("name", "title")
+NAME_KEYS = ("name", "title", "label", "value")
 MAX_SAFE_JS_INTEGER = 2**53 - 1
 
 
@@ -93,17 +93,20 @@ def object_name_keys(table, model_metadata, definition):
                 display_text(definition.get("code_field")),
                 "number" if kind == "project" else None,
                 "code",
+                "externalNumber",
+                "external_number",
             ),
         )
     )
     return names, codes
 
 
-async def object_presentations(session, ids, now=None):
+async def object_presentations(session, ids, now=None, known=None):
     """Resolve display fields using stable entity tables and persistent field keys."""
     if not ids:
         return {}
     now = now or datetime.now(UTC)
+    known = known or now
     entity = BusinessEntityVersion
     rows = (
         await session.execute(
@@ -121,7 +124,7 @@ async def object_presentations(session, ids, now=None):
                 entity,
                 and_(
                     entity.business_entity_id == BusinessEntity.id,
-                    *temporal_predicates(entity, now, now),
+                    *temporal_predicates(entity, now, known),
                 ),
             )
             .where(BusinessObject.id.in_(ids))
@@ -145,21 +148,23 @@ async def object_presentations(session, ids, now=None):
             and_(
                 version.business_entity_field_id == field.id,
                 version.status == BusinessDefinitionStatus.ACTIVE,
-                version.definition_json["type"].as_string().in_((Type.STRING, Type.TEXT)),
-                *temporal_predicates(version, now, now),
+                version.definition_json["type"]
+                .as_string()
+                .in_((Type.STRING, Type.TEXT, Type.INTEGER, Type.BIG_INTEGER)),
+                *temporal_predicates(version, now, known),
             ),
         )
         .join(
             value,
             and_(
                 value.business_object_field_id == slot.id,
-                *temporal_predicates(value, now, now),
+                *temporal_predicates(value, now, known),
             ),
         )
         .where(slot.business_object_id.in_(keys), func.lower(field.persistent_key).in_(wanted))
         .order_by(field.id)
     ):
-        if label := display_text(raw):
+        if label := (str(raw) if type(raw) is int else display_text(raw)):
             values.setdefault(object_id, {}).setdefault(key.lower(), label)
     objects = {}
     for row in rows:
@@ -169,6 +174,7 @@ async def object_presentations(session, ids, now=None):
         code = next((fields[key.lower()] for key in codes if key.lower() in fields), None)
         objects[row.id] = {
             "id": row.id,
+            **({"idText": str(row.id)} if row.id > MAX_SAFE_JS_INTEGER else {}),
             "name": name,
             "code": code if code != name else None,
             "entityId": row.business_entity_id,
@@ -177,9 +183,11 @@ async def object_presentations(session, ids, now=None):
     return objects
 
 
-async def object_labels(session, ids, now):
-    objects = await object_presentations(session, ids, now)
-    return {identity: (obj["entityId"], obj["name"]) for identity, obj in objects.items()}
+async def object_labels(session, ids, now, known=None):
+    objects = await object_presentations(session, ids, now, known)
+    return {
+        identity: (obj["entityId"], obj["name"] or obj["code"]) for identity, obj in objects.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -239,14 +247,14 @@ def links(declared, value):
         yield declared.kind, value
 
 
-def value_display(declared, value, objects, sources):
+def value_display(declared, value, objects, sources, basis="current"):
     kind = declared.kind
     if declared.item and isinstance(value, list):
         return BusinessValueDisplay(
             kind=kind,
             rawValue=value,
             itemKind=declared.item.kind,
-            items=[value_display(declared.item, item, objects, sources) for item in value],
+            items=[value_display(declared.item, item, objects, sources, basis) for item in value],
         )
     if kind == Type.BIG_INTEGER and type(value) is int and abs(value) > MAX_SAFE_JS_INTEGER:
         return BusinessValueDisplay(kind=kind, rawValue=value, label=str(value))
@@ -274,14 +282,15 @@ def value_display(declared, value, objects, sources):
     return BusinessValueDisplay(
         kind=kind,
         rawValue=value,
-        label=label or f"{name} #{value}",
-        labelBasis="current" if label else None,
+        label=label or ("Unnamed" if resolved else "Reference not configured"),
+        labelBasis=basis if label else None,
         target=target,
         resolved=resolved,
     )
 
 
-async def field_definitions(session, field_ids, validated_ids, now):
+async def field_definitions(session, field_ids, validated_ids, now, known=None):
+    known = known or now
     field = BusinessEntityField
     version = BusinessEntityFieldVersion
     current = {}
@@ -294,7 +303,7 @@ async def field_definitions(session, field_ids, validated_ids, now):
                     version,
                     and_(
                         version.business_entity_field_id == field.id,
-                        *temporal_predicates(version, now, now),
+                        *temporal_predicates(version, now, known),
                     ),
                 )
                 .where(field.id.in_(field_ids))
@@ -310,9 +319,12 @@ async def field_definitions(session, field_ids, validated_ids, now):
     return current, versions
 
 
-async def field_presentations(session, field_slots):
+async def field_presentations(session, field_slots, *, at=None, known=None, owners=None):
     """Read monitoring fields by (field ID, slot ID), deriving the field from legacy slots."""
-    now = datetime.now(UTC)
+    basis = "as_of" if at is not None or known is not None else "current"
+    now = at or datetime.now(UTC)
+    known = known or now
+    field_slots = list(field_slots)
     slot_ids = {slot_id for _, slot_id in field_slots if recorded_id(slot_id)}
     slots = {}
     if slot_ids:
@@ -330,7 +342,8 @@ async def field_presentations(session, field_slots):
         fields[field_id, slot_id] = (slot.business_entity_field_id if slot else field_id, slot)
 
     owner_ids = {slot.business_object_id for _, slot in fields.values() if slot is not None}
-    owners = await DataService(session).get_objects(owner_ids, at=now, known_at=now)
+    if owners is None:
+        owners = await DataService(session).get_objects(owner_ids, at=now, known_at=known)
     slot_values = {item.object_field_id: item for obj in owners for item in obj.fields}
     canonical = {
         pair: slot_values.get(slot.id) if slot else None for pair, (_, slot) in fields.items()
@@ -344,6 +357,7 @@ async def field_presentations(session, field_slots):
             if value is not None and value.validated_against_field_version_id is not None
         },
         now,
+        known,
     )
     relations = await relation_targets(session, versions.values())
 
@@ -367,7 +381,8 @@ async def field_presentations(session, field_slots):
             for kind, identity in links(declared, value.value):
                 (source_ids if kind == Type.SOURCE else object_ids).add(identity)
 
-    objects = await object_labels(session, object_ids, now)
+    identities = await object_presentations(session, object_ids, now, known)
+    objects = {i: (obj["entityId"], obj["name"] or obj["code"]) for i, obj in identities.items()}
     sources = await source_labels(session, source_ids)
     entity = BusinessEntityVersion
     entity_names = {}
@@ -377,7 +392,7 @@ async def field_presentations(session, field_slots):
                 await session.execute(
                     select(entity.business_entity_id, entity.label).where(
                         entity.business_entity_id.in_(entity_ids),
-                        *temporal_predicates(entity, now, now),
+                        *temporal_predicates(entity, now, known),
                     )
                 )
             ).all()
@@ -407,16 +422,12 @@ async def field_presentations(session, field_slots):
         result[pair] = {
             "businessField": field_display.model_dump() if field_display else None,
             "businessObjectFieldId": slot.id if slot else None,
-            "businessObject": {
-                "id": slot.business_object_id,
-                "name": objects.get(slot.business_object_id, (None, None))[1],
-            }
-            if slot
-            else None,
+            "businessObject": identities.get(slot.business_object_id) if slot else None,
+            "canonicalValueScope": "current" if basis == "current" else "as_of",
             "canonicalValueId": value.value_id if value else None,
             "canonicalValue": value.value if value else None,
             "canonicalDisplay": (
-                value_display(declared, value.value, objects, sources).model_dump(
+                value_display(declared, value.value, objects, sources, basis).model_dump(
                     exclude_unset=True
                 )
                 if value and value.value_id is not None
@@ -424,3 +435,92 @@ async def field_presentations(session, field_slots):
             ),
         }
     return result
+
+
+async def reference_options(session, field_id, search, offset):
+    """Page possible targets of this field's declared reference, including nested list items."""
+    from sqlalchemy import or_, text
+
+    from monitoring.business_context import NAME_MATCHES, times
+
+    stamp = times()
+    current, versions = await field_definitions(
+        session, {field_id}, set(), stamp["at"], stamp["known"]
+    )
+    version = current.get(field_id, (None, None))[1]
+    if version is None or version.status != BusinessDefinitionStatus.ACTIVE:
+        return {"items": [], "more": False}
+    relations = await relation_targets(session, versions.values())
+    kind = definition_type(version.definition_json, relations.get(version.id))
+    while kind.item:
+        kind = kind.item
+    if kind.kind == Type.SOURCE:
+        query = source_query()
+        if search:
+            query = query.where(
+                or_(
+                    func.strpos(func.lower(Source.url), search.lower()) > 0,
+                    func.strpos(func.lower(StoredFile.original_name), search.lower()) > 0,
+                )
+            )
+        rows = (await session.execute(query.order_by(Source.id).offset(offset).limit(21))).all()
+        choices = [
+            {"id": s.id, "name": display_text(name) or s.url or "Unnamed source"}
+            for s, name in rows
+        ]
+    elif kind.kind == Type.REFERENCE and kind.entity_id:
+        query = select(BusinessObject.id).where(
+            BusinessObject.business_entity_id == kind.entity_id,
+            BusinessObject.archived_at.is_(None),
+        )
+        if search:
+            query = query.where(
+                BusinessObject.id.in_(
+                    text(f"WITH {NAME_MATCHES} SELECT node FROM named_nodes").bindparams(
+                        search=search, **stamp
+                    )
+                )
+            )
+        ids = (
+            await session.scalars(query.order_by(BusinessObject.id).offset(offset).limit(21))
+        ).all()
+        labels = await object_presentations(session, ids, stamp["at"], stamp["known"])
+        choices = [
+            {"id": i, "name": labels[i]["name"] or labels[i]["code"] or "Unnamed"} for i in ids
+        ]
+    else:
+        choices = []
+    return {"items": choices[:20], "more": len(choices) > 20}
+
+
+async def history_presentations(session, rows, *, at=None, known=None):
+    """Use each row's validated type and resolve target names at the requested display time."""
+    now = datetime.now(UTC)
+    _, versions = await field_definitions(
+        session,
+        set(),
+        {r.validated_against_field_version_id for r in rows},
+        at or now,
+        known or now,
+    )
+    targets = await relation_targets(session, versions.values())
+    types = {v.id: definition_type(v.definition_json, targets.get(v.id)) for v in versions.values()}
+    refs = {
+        ref
+        for row in rows
+        for ref in links(
+            types.get(row.validated_against_field_version_id, ValueType("unknown")), row.value
+        )
+    }
+    objects = await object_labels(
+        session, {i for kind, i in refs if kind == Type.REFERENCE}, at or now, known or now
+    )
+    sources = await source_labels(session, {i for kind, i in refs if kind == Type.SOURCE})
+    for row in rows:
+        row.display = value_display(
+            types.get(row.validated_against_field_version_id, ValueType("unknown")),
+            row.value,
+            objects,
+            sources,
+            "as_of" if at is not None or known is not None else "current",
+        )

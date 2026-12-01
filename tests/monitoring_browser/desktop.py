@@ -333,7 +333,7 @@ def check_desktop(stack, directory, extension, studio, agents, source_id, full_j
                 lambda: browser.script(
                     """
                     const button = [...document.querySelectorAll('button')].find(
-                      item => item.getAttribute('aria-label') === 'Open snapshot #' + arguments[0]);
+                      item => item.dataset.snapshotId === String(arguments[0]));
                     if (!button || button.disabled) return false;
                     button.click();
                     return true;

@@ -1,24 +1,25 @@
 """Page object reviews and their source-scoped, recorded findings."""
 
 from collections import defaultdict
-from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select, text
 
 from business_layer.schemas.models import BusinessObjectField
 from monitoring.attention import MONITORING_TASKS, OPEN_TASKS
+from monitoring.business_context import SEARCH_CTES, business_contexts, times
+from monitoring.captured_fields import captured_fields
+from monitoring.evidence_display import comparison_values, extraction_issues, observation_values
 from monitoring.models import MonitoringJob, SourceCheckRun
 from monitoring.presentation import (
     display_text,
-    field_definitions,
-    object_presentations,
+    field_presentations,
     recorded_id,
     source_query,
 )
 from monitoring.review import EVIDENCE_STATUS
 from monitoring.security import MonitoringError
-from monitoring.workspace import captured_results, task_summary
+from monitoring.workspace import task_summary
 from sources.schemas.models import Source
 from tasks.schemas.models import TaskStatus
 from tasks.services.task import TASK_STATUS_TRANSITIONS
@@ -54,8 +55,8 @@ LATEST_CHECK = """
     ) latest ON true
 """
 
-OBJECT_INBOX = text(f"""
-    WITH grouped AS (
+OBJECT_INBOX = f"""
+    WITH RECURSIVE /* search context */ grouped AS (
         SELECT t.object_id, count(DISTINCT t.id) AS task_count,
                count(DISTINCT t.source_id) AS source_count,
                count(DISTINCT slot.id) AS field_count,
@@ -70,7 +71,7 @@ OBJECT_INBOX = text(f"""
         LEFT JOIN business_object_fields slot
             ON slot.id = refs.reference_id AND slot.business_object_id = t.object_id
         {LATEST_CHECK.format(statuses="'completed', 'failed'")}
-        WHERE {OPEN_TASKS}
+        WHERE {OPEN_TASKS} /* object filter */
         GROUP BY t.object_id
     )
     SELECT page.*, counter.total
@@ -80,15 +81,23 @@ OBJECT_INBOX = text(f"""
         OFFSET :offset LIMIT :limit
     ) page ON true
     ORDER BY priority DESC, last_checked DESC NULLS LAST, object_id
-""")
+"""
 
 
-async def object_inbox(session, offset, limit):
-    rows = (
-        (await session.execute(OBJECT_INBOX, {"offset": offset, "limit": limit})).mappings().all()
-    )
+async def object_inbox(session, offset, limit, search=""):
+    sql = OBJECT_INBOX
+    if search:
+        sql = sql.replace("/* search context */", SEARCH_CTES + ",").replace(
+            "/* object filter */",
+            """AND (t.object_id IN (SELECT node FROM walk) OR EXISTS (SELECT 1 FROM sources s
+            LEFT JOIN stored_files f ON f.id=s.file_id WHERE s.id=t.source_id AND
+            (strpos(lower(s.url), lower(:search)) > 0
+              OR strpos(lower(f.original_name), lower(:search)) > 0)))""",
+        )
+    params = {**times(), "offset": offset, "limit": limit, "search": search}
+    rows = (await session.execute(text(sql), params)).mappings().all()
     identities = {row["object_id"] for row in rows if row["object_id"] is not None}
-    objects = await object_presentations(session, identities)
+    objects = await business_contexts(session, identities)
     return {
         "total": rows[0]["total"],
         "offset": offset,
@@ -119,17 +128,15 @@ def recorded_uuid(value):
 async def recorded_checks(session, check_ids):
     if not check_ids:
         return {}
-    checks = {}
-    for job, check in await session.execute(
-        select(MonitoringJob, SourceCheckRun)
-        .join(SourceCheckRun, SourceCheckRun.job_id == MonitoringJob.id)
-        .where(MonitoringJob.id.in_(check_ids), MonitoringJob.status == "completed")
-    ):
-        rows = check.field_results or []
-        if any(not field.get("selectorUuid") for field in rows):
-            rows = list((await captured_results(session, job, check)).values())
-        checks[job.id] = (job, rows)
-    return checks
+    pairs = (
+        await session.execute(
+            select(MonitoringJob, SourceCheckRun)
+            .join(SourceCheckRun, SourceCheckRun.job_id == MonitoringJob.id)
+            .where(MonitoringJob.id.in_(check_ids), MonitoringJob.status == "completed")
+        )
+    ).all()
+    fields = await captured_fields(session, pairs)
+    return {job.id: (job, list(fields[job.id].values())) for job, _ in pairs}
 
 
 def finding_pointers(task):
@@ -198,9 +205,19 @@ async def present_fields(session, object_id, captures):
                 )
             ).all()
         )
-    definitions, _ = await field_definitions(
-        session, set(by_slot.values()), set(), datetime.now(UTC)
+    presentations = await field_presentations(
+        session, [(field, slot) for slot, field in by_slot.items()]
     )
+    observed = await observation_values(
+        session,
+        {
+            field[key]
+            for _, field in captures
+            for key in ("observationId", "previousObservationId", "baselineObservationId")
+            if recorded_id(field.get(key))
+        },
+    )
+    issues = await extraction_issues(session, captures)
     output = {}
     for job, field in captures:
         slot = field.get("businessObjectFieldId")
@@ -213,14 +230,10 @@ async def present_fields(session, object_id, captures):
         ):
             continue
         field_id = by_slot[slot]
-        key, version = definitions.get(field_id, (None, None))
         output[job.id, selector] = {
-            "businessField": {
-                "id": field_id,
-                "persistentKey": key,
-                "name": version.label if version else key,
-            },
-            "businessObjectFieldId": slot,
+            **presentations[field_id, slot],
+            **comparison_values(observed, field, job),
+            "extractionIssues": issues.get((job.id, field.get("evaluationId")), []),
             "selectorUuid": selector,
             "status": status,
             "checkId": job.id,
@@ -247,7 +260,7 @@ def presented_fields(presentations, captures):
 
 
 async def object_review(session, object_id, offset, limit, *, task_id=None):
-    obj = (await object_presentations(session, [object_id])).get(object_id)
+    obj = (await business_contexts(session, [object_id])).get(object_id)
     if obj is None:
         raise MonitoringError(404, "BUSINESS_OBJECT_NOT_FOUND")
     params = {"object": object_id, "offset": offset, "limit": limit}

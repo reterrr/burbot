@@ -27,6 +27,21 @@ class Pagination(BaseModel):
 
 
 class InboxQuery(Pagination):
+    display: bool = False
+    finding: (
+        Literal[
+            "INITIAL_EVIDENCE",
+            "CHANGED",
+            "UNCHANGED",
+            "MISSING",
+            "AMBIGUOUS",
+            "CONFLICT",
+            "EXTRACTION_FAILED",
+        ]
+        | None
+    ) = None
+    search: str | None = Field(default=None, max_length=250)
+    order: Literal["source", "reason", "status", "date"] | None = None
     status: Literal[TaskStatus.PENDING, TaskStatus.IN_PROGRESS] | None = None
     type: TaskType | None = None
     reason: TaskReason | None = None
@@ -92,6 +107,7 @@ class TaskStatusChangeRequest(BaseModel):
 
 
 class TaskResponse(BaseModel):
+    display: dict[str, Any] | None = None
     model_config = ConfigDict(
         from_attributes=True,
     )
@@ -158,6 +174,7 @@ class WorkflowStartRequest(BaseModel):
 
 
 class WorkflowResponse(BaseModel):
+    display: dict[str, Any] | None = None
     model_config = ConfigDict(
         from_attributes=True,
     )

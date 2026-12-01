@@ -3,18 +3,55 @@
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Query, Response, status
+from fastapi import APIRouter, Body, HTTPException, Query, Response, status
 
-from business_layer.api.dependencies import DataServiceDep
+from business_layer.api.dependencies import DataServiceDep, SessionDep
 from business_layer.schemas.models.dtos import (
     AssignFieldValuesRequest,
+    BusinessDisplayContext,
+    BusinessFieldOptions,
     BusinessObjectFieldValueRead,
     BusinessObjectRead,
+    BusinessValueDisplay,
     CreateObjectRequest,
     CreateObjectResponse,
 )
+from monitoring.business_context import business_contexts, times
+from monitoring.presentation import field_presentations
 
 router = APIRouter(prefix="/business", tags=["business data"])
+
+
+async def display_objects(session, objects, at, known_at):
+    stamp = times(at, known_at)
+    contexts = await business_contexts(session, [obj.id for obj in objects], **stamp)
+    slots = [
+        (field.business_entity_field_id, field.object_field_id)
+        for obj in objects
+        for field in obj.fields
+    ]
+    values = await field_presentations(session, slots, owners=objects, **stamp)
+    for obj in objects:
+        if context := contexts.get(obj.id):
+            obj.display = BusinessDisplayContext.model_validate(context)
+        for field in obj.fields:
+            projection = values[field.business_entity_field_id, field.object_field_id]
+            field.fieldLabel = projection["businessField"]["name"]
+            if value := projection["canonicalDisplay"]:
+                field.display = BusinessValueDisplay.model_validate(value)
+    return objects
+
+
+@router.get("/fields/{field_id}/options", response_model=BusinessFieldOptions)
+async def business_field_options(
+    field_id: int,
+    session: SessionDep,
+    search: str = Query("", max_length=250),
+    offset: int = Query(0, ge=0),
+):
+    from monitoring.presentation import reference_options
+
+    return await reference_options(session, field_id, search, offset)
 
 
 @router.post(
@@ -36,21 +73,43 @@ async def create_object(
 )
 async def list_objects(
     entity_id: int,
+    session: SessionDep,
     service: DataServiceDep,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
     include_archived: bool = False,
     at: datetime | None = None,
     known_at: datetime | None = None,
+    display: bool = False,
+    search: str | None = Query(None, max_length=250),
 ) -> list[BusinessObjectRead]:
-    return await service.list_objects(
+    objects = await service.list_objects(
         entity_id,
         offset=offset,
         limit=limit,
         include_archived=include_archived,
+        search=search,
         at=at,
         known_at=known_at,
     )
+    return await display_objects(session, objects, at, known_at) if display else objects
+
+
+@router.get("/objects/{object_id}/relationships", response_model=BusinessDisplayContext)
+async def object_relationships(
+    object_id: int,
+    session: SessionDep,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    at: datetime | None = None,
+    known_at: datetime | None = None,
+):
+    result = await business_contexts(
+        session, [object_id], at=at, known=known_at, offset=offset, limit=limit
+    )
+    if object_id not in result:
+        raise HTTPException(404, "Business object not found")
+    return result[object_id]
 
 
 @router.get(
@@ -59,11 +118,16 @@ async def list_objects(
 )
 async def get_object(
     object_id: int,
+    session: SessionDep,
     service: DataServiceDep,
     at: datetime | None = None,
     known_at: datetime | None = None,
+    display: bool = False,
 ) -> BusinessObjectRead:
-    return await service.get_object(object_id, at=at, known_at=known_at)
+    obj = await service.get_object(object_id, at=at, known_at=known_at)
+    if display:
+        await display_objects(session, [obj], at, known_at)
+    return obj
 
 
 @router.patch(
@@ -105,19 +169,27 @@ async def delete_object(
 )
 async def get_object_field_history(
     object_field_id: int,
+    session: SessionDep,
     service: DataServiceDep,
     at: datetime | None = None,
     known_at: datetime | None = None,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
+    display: bool = False,
 ) -> list[BusinessObjectFieldValueRead]:
-    return await service.get_object_field_value_history(
+    rows = await service.get_object_field_value_history(
         object_field_id,
         at=at,
         known_at=known_at,
         offset=offset,
         limit=limit,
     )
+
+    if display and rows:
+        from monitoring.presentation import history_presentations
+
+        await history_presentations(session, rows, at=at, known=known_at)
+    return rows
 
 
 @router.post("/objects/{object_id}/sync-fields", response_model=CreateObjectResponse)

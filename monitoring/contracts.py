@@ -6,7 +6,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from business_layer.schemas.models.dtos import BusinessFieldDisplay, BusinessValueDisplay
+from business_layer.schemas.models.dtos import (
+    BusinessDisplayContext,
+    BusinessFieldDisplay,
+    BusinessValueDisplay,
+)
 from extraction.schemas.api import Identifier
 from extraction.schemas.selector_tree import (
     PortableModel,
@@ -130,9 +134,8 @@ class SnapshotCommandAck(PortableModel):
         return self
 
 
-class ReviewedObject(BaseModel):
-    id: int
-    name: str | None
+class ReviewedObject(BusinessDisplayContext):
+    pass
 
 
 class TaskReferenceDisplay(BaseModel):
@@ -142,6 +145,10 @@ class TaskReferenceDisplay(BaseModel):
 
 
 class ReviewedFieldValues(BaseModel):
+    canonicalValueScope: Literal["current", "as_of"] | None = None
+    extractionIssues: list[str] = Field(default_factory=list)
+    normalizedEvidence: str | list[str | None] | None = None
+    comparison: str | None = None
     businessField: BusinessFieldDisplay | None = None
     businessObjectFieldId: int | None
     businessObject: ReviewedObject | None = None
@@ -183,6 +190,8 @@ class TrackedFieldResponse(ReviewedFieldValues):
 
 
 class SourceReviewResponse(BaseModel):
+    checkTasks: dict[str, Any] | None = None
+    associatedObjects: list[ReviewedObject] = Field(default_factory=list)
     id: int
     source: dict[str, Any]
     latestCheck: dict[str, Any] | None
@@ -216,7 +225,7 @@ class ObjectInboxItem(BaseModel):
     severity: Literal["high", "normal", "informational"]
 
 
-class ObjectFinding(BaseModel):
+class ObjectFinding(ReviewedFieldValues):
     businessField: BusinessFieldDisplay
     businessObjectFieldId: int
     selectorUuid: UUID

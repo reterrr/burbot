@@ -2,7 +2,7 @@
 
 import asyncio
 import os
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response
@@ -75,7 +75,13 @@ from monitoring.snapshots import (
     snapshot_record,
 )
 from monitoring.storage import ARCHIVE_CHUNK_BYTES, ARCHIVE_MEDIA_TYPE, storage_from_env
-from monitoring.workspace import check_history, field_review, source_review
+from monitoring.workspace import (
+    browse_checks,
+    check_history,
+    field_review,
+    source_review,
+    workflow_checks,
+)
 from shared.database import get_session
 
 
@@ -467,10 +473,14 @@ async def history(
     "/objects", dependencies=[Depends(operator)], response_model=MonitoringPage[ObjectInboxItem]
 )
 async def get_object_inbox(
-    session: Session, response: Response, offset: PageOffset = 0, limit: PageLimit = 20
+    session: Session,
+    response: Response,
+    offset: PageOffset = 0,
+    limit: PageLimit = 20,
+    search: str = Query("", max_length=250),
 ):
     response.headers["Cache-Control"] = "no-store"
-    return await object_inbox(session, offset, limit)
+    return await object_inbox(session, offset, limit, search.strip())
 
 
 @router.get(
@@ -506,11 +516,34 @@ async def get_finding_history(
     return await finding_history(session, task_id, offset, limit)
 
 
+@router.get("/workflow-checks", dependencies=[Depends(operator)])
+async def get_workflow_checks(
+    session: Session, ids: Annotated[list[int], Query(min_length=1, max_length=100)]
+):
+    if any(i <= 0 or i > 2**63 - 1 for i in ids):
+        raise HTTPException(422, "Invalid workflow identifier")
+    return await workflow_checks(session, ids)
+
+
+@router.get("/checks", dependencies=[Depends(operator)])
+async def list_studio_checks(
+    session: Session,
+    issue: Literal["all", "failed", "changed"] = "all",
+    search: str = Query("", max_length=250),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+):
+    return await browse_checks(
+        session, issue=issue, search=search.strip(), offset=offset, limit=limit
+    )
+
+
 @router.get("/attention/sources", dependencies=[Depends(operator)])
 async def get_attention_sources(
     session: Session,
     response: Response,
     search: Annotated[str, Query(max_length=2048)] = "",
+    business_search: Annotated[bool, Query(alias="businessSearch")] = False,
     issue: AttentionIssue | None = None,
     sort: AttentionSort = "priority",
     include_all: Annotated[bool, Query(alias="includeAll")] = False,
@@ -524,6 +557,7 @@ async def get_attention_sources(
         issue=issue,
         sort=sort,
         include_all=include_all,
+        business_search=business_search,
         offset=offset,
         limit=limit,
     )

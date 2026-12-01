@@ -1,18 +1,18 @@
 """Read the source, field evidence, and tasks at their respective capture boundaries."""
 
-from collections import defaultdict
-from uuid import UUID
-
-from sqlalchemy import and_, bindparam, func, or_, select, text
+from sqlalchemy import bindparam, or_, select, text
 from sqlalchemy.orm import load_only
 
-from extraction.schemas.models import ConcreteValue, ExtractionRun, FieldObservation
-from extraction.schemas.selector import Selector, SelectorEvaluation, SelectorVersion
-from monitoring.archives import archive_summary, summarize_archive
+from extraction.schemas.models import ExtractionRun
+from extraction.schemas.selector import Selector
 from monitoring.attention import MONITORING_TASKS, OPEN_TASKS
+from monitoring.business_context import SEARCH_CTES, source_contexts, source_search, times
+from monitoring.captured_fields import captured_fields
+from monitoring.check_display import job_display, safe_error_code
+from monitoring.evidence_display import comparison_values, extraction_issues, observation_values
 from monitoring.models import MonitoringJob, MonitoringJobSelector, SourceCheckRun
 from monitoring.presentation import field_presentations, recorded_id, source_record
-from monitoring.review import EVIDENCE_STATUS, OPEN_REVIEW_STATUSES, recorded_selector
+from monitoring.review import OPEN_REVIEW_STATUSES, recorded_selector
 from monitoring.security import MonitoringError
 from sources.schemas.api import SourceSnapshotResponse
 from sources.schemas.models import SourceSnapshot
@@ -26,6 +26,9 @@ async def check_record(session, source_id, *, check_id=None, completed=False):
         .outerjoin(SourceCheckRun, SourceCheckRun.job_id == MonitoringJob.id)
         .options(
             load_only(
+                MonitoringJob.claimed_at,
+                MonitoringJob.attempt_count,
+                MonitoringJob.processing_attempts,
                 MonitoringJob.id,
                 MonitoringJob.source_id,
                 MonitoringJob.created_at,
@@ -64,42 +67,102 @@ def check_summary(pair):
         "changeStatus": check.change_status if check else None,
         "snapshotId": job.source_snapshot_id,
         "extractionRunId": job.extraction_run_id,
-        "errorCode": job.error_code,
-        "archive": archive_summary(job),
+        "errorCode": safe_error_code(job.error_code),
+        **job_display(job, check),
     }
 
 
 async def check_history(session, source_id, offset, limit):
-    job = MonitoringJob
-    check = SourceCheckRun
+    rows = await session.execute(
+        select(MonitoringJob, SourceCheckRun)
+        .outerjoin(SourceCheckRun, SourceCheckRun.job_id == MonitoringJob.id)
+        .where(MonitoringJob.source_id == source_id, MonitoringJob.status.in_(SETTLED))
+        .order_by(MonitoringJob.created_at.desc(), MonitoringJob.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    return [check_summary(pair) for pair in rows]
+
+
+async def browse_checks(session, *, issue, search, offset, limit):
+    filters = ["j.status IN ('completed','failed')"]
+    if issue == "failed":
+        filters.append("j.status = 'failed'")
+    elif issue == "changed":
+        filters.append("""(c.change_status IN (
+            'CONTENT_CHANGED','STRUCTURE_CHANGED','CONTENT_AND_STRUCTURE_CHANGED')
+            OR c.field_results @> '[{"status":"FIELD_CHANGED"}]'::jsonb)""")
+    if search:
+        filters.append(source_search())
+    scope = f"""FROM monitoring_jobs j JOIN sources s ON s.id=j.source_id
+        LEFT JOIN stored_files f ON f.id=s.file_id LEFT JOIN source_check_runs c ON c.job_id=j.id
+        WHERE {" AND ".join(filters)}"""
+    head = f"WITH RECURSIVE {SEARCH_CTES}, " if search else "WITH "
+    params = {**times(), "search": search, "offset": offset, "limit": limit}
     rows = (
         await session.execute(
-            select(
-                job.id,
-                job.status,
-                job.source_snapshot_id.label("snapshotId"),
-                job.extraction_run_id.label("extractionRunId"),
-                job.error_code.label("errorCode"),
-                job.snapshot_policy,
-                job.archive_result,
-                check.change_status.label("changeStatus"),
-                func.coalesce(job.completed_at, check.processed_at, job.created_at).label(
-                    "checkedAt"
-                ),
-            )
-            .outerjoin(check, check.job_id == job.id)
-            .where(job.source_id == source_id, job.status.in_(SETTLED))
-            .order_by(job.created_at.desc(), job.id.desc())
-            .offset(offset)
-            .limit(limit)
+            text(f"""{head} filtered AS (
+        SELECT j.id, j.created_at {scope}
+        ), page AS (SELECT * FROM filtered ORDER BY created_at DESC, id DESC
+                    OFFSET :offset LIMIT :limit)
+        SELECT p.id, (SELECT count(*) FROM filtered) AS total FROM (SELECT 1) base
+        LEFT JOIN page p ON true ORDER BY p.created_at DESC, p.id DESC"""),
+            params,
         )
-    ).mappings()
+    ).all()
+    ids = [row.id for row in rows if row.id]
     items = []
-    for row in rows:
-        item = dict(row)
-        item["archive"] = summarize_archive(item.pop("snapshot_policy"), item.pop("archive_result"))
-        items.append(item)
-    return items
+    if ids:
+        from monitoring.presentation import source_query
+        from sources.schemas.models import Source
+
+        records = (
+            await session.execute(
+                select(MonitoringJob, SourceCheckRun)
+                .outerjoin(SourceCheckRun, SourceCheckRun.job_id == MonitoringJob.id)
+                .where(MonitoringJob.id.in_(ids))
+                .order_by(MonitoringJob.created_at.desc(), MonitoringJob.id.desc())
+            )
+        ).all()
+        sources = {
+            src.id: {"id": src.id, "url": src.url, "name": name, "state": src.state}
+            for src, name in await session.execute(
+                source_query().where(Source.id.in_({job.source_id for job, _ in records}))
+            )
+        }
+        items = [
+            {**check_summary((job, check)), "source": sources[job.source_id]}
+            for job, check in records
+        ]
+    return {"items": items, "total": rows[0].total, "offset": offset, "limit": limit}
+
+
+async def workflow_checks(session, ids):
+    """The most recent settled check for each workflow's exact source **and** snapshot."""
+    from tasks.schemas.models import Workflow
+
+    job = MonitoringJob
+    check = SourceCheckRun
+    latest = (
+        select(job.id)
+        .where(
+            job.source_id == Workflow.source_id,
+            job.source_snapshot_id == Workflow.source_snapshot_id,
+            job.status.in_(SETTLED),
+        )
+        .order_by(job.created_at.desc(), job.id.desc())
+        .limit(1)
+        .correlate(Workflow)
+        .scalar_subquery()
+    )
+    rows = await session.execute(
+        select(Workflow.id, job, check)
+        .select_from(Workflow)
+        .join(job, job.id == latest)
+        .outerjoin(check, check.job_id == job.id)
+        .where(Workflow.id.in_(ids))
+    )
+    return {workflow: check_summary((j, c)) for workflow, j, c in rows}
 
 
 async def capture_snapshot(session, job):
@@ -112,52 +175,9 @@ async def capture_snapshot(session, job):
 
 
 async def captured_results(session, job, check):
-    if check is None:
+    if not job or not check:
         return {}
-    rows = [row for row in check.field_results or [] if row.get("status") in EVIDENCE_STATUS]
-    # Older rows can recover their selector through an evaluation owned by this run and pin.
-    legacy_ids = {
-        row["evaluationId"]
-        for row in rows
-        if not row.get("selectorUuid") and recorded_id(row.get("evaluationId"))
-    }
-    by_evaluation = {}
-    if legacy_ids:
-        by_evaluation = dict(
-            (
-                await session.execute(
-                    select(SelectorEvaluation.id, Selector.uuid)
-                    .join(
-                        SelectorVersion,
-                        SelectorVersion.id == SelectorEvaluation.selector_version_id,
-                    )
-                    .join(Selector, Selector.id == SelectorVersion.selector_id)
-                    .join(
-                        MonitoringJobSelector,
-                        and_(
-                            MonitoringJobSelector.version_id == SelectorVersion.id,
-                            MonitoringJobSelector.selector_id == Selector.id,
-                        ),
-                    )
-                    .where(
-                        Selector.source_id == job.source_id,
-                        MonitoringJobSelector.job_id == job.id,
-                        SelectorEvaluation.id.in_(legacy_ids),
-                        SelectorEvaluation.extraction_run_id == job.extraction_run_id,
-                        SelectorEvaluation.source_snapshot_id == job.source_snapshot_id,
-                    )
-                )
-            ).all()
-        )
-    results = {}
-    for row in rows:
-        identity = row.get("selectorUuid") or by_evaluation.get(row.get("evaluationId"))
-        try:
-            identity = UUID(str(identity))
-        except ValueError:
-            continue
-        results[identity] = {**row, "selectorUuid": str(identity)}
-    return results
+    return (await captured_fields(session, [(job, check)]))[job.id]
 
 
 def task_summary(row):
@@ -215,40 +235,6 @@ async def older_tasks(session, source_id, latest_id, offset, limit):
     }
 
 
-async def evidence_values(session, source_id, identities):
-    if not identities:
-        return {}
-    rows = (
-        await session.execute(
-            select(
-                FieldObservation.id,
-                FieldObservation.extraction_run_id,
-                ConcreteValue.raw_value,
-            )
-            .join(ExtractionRun, ExtractionRun.id == FieldObservation.extraction_run_id)
-            .join(
-                ConcreteValue,
-                or_(
-                    ConcreteValue.id == FieldObservation.concrete_value_id,
-                    and_(
-                        FieldObservation.concrete_value_id.is_(None),
-                        ConcreteValue.field_observation_id == FieldObservation.id,
-                    ),
-                ),
-            )
-            .where(ExtractionRun.source_id == source_id, FieldObservation.id.in_(identities))
-            .order_by(FieldObservation.id, ConcreteValue.value_index, ConcreteValue.id)
-        )
-    ).all()
-    observed = defaultdict(list)
-    for identity, run_id, value in rows:
-        observed[identity, run_id].append(value)
-    return {
-        identity: (run_id, values[0] if len(values) == 1 else values)
-        for (identity, run_id), values in observed.items()
-    }
-
-
 async def field_contexts(session, source_id, selectors, results, job):
     field_slots = {}
     for selector in selectors:
@@ -260,9 +246,8 @@ async def field_contexts(session, source_id, selectors, results, job):
             slot_id if recorded_id(slot_id) else None,
         )
     presentations = await field_presentations(session, field_slots.values())
-    observations = await evidence_values(
+    observations = await observation_values(
         session,
-        source_id,
         {
             identity
             for row in results.values()
@@ -273,13 +258,11 @@ async def field_contexts(session, source_id, selectors, results, job):
             if recorded_id(identity)
         },
     )
+    issues = await extraction_issues(session, [(job, row) for row in results.values()])
     tasks = await linked_tasks(session, source_id, results)
     contexts = []
     for selector in selectors:
         row = results.get(selector.uuid, {})
-        previous = row.get("previousObservationId", row.get("baselineObservationId"))
-        current = row.get("observationId")
-        current_run, current_value = observations.get(current, (None, None))
         contexts.append(
             {
                 **presentations[field_slots[selector.uuid]],
@@ -288,12 +271,10 @@ async def field_contexts(session, source_id, selectors, results, job):
                 "selectorVersionUuid": row.get("selectorVersionUuid"),
                 "configured": selector.active_version_id is not None,
                 "status": row.get("status"),
-                "previousObservationId": previous,
-                "observationId": current,
-                "previousEvidence": observations.get(previous, (None, None))[1],
-                "currentEvidence": current_value
-                if job and current_run == job.extraction_run_id
-                else None,
+                **comparison_values(observations, row, job),
+                "extractionIssues": issues.get((job.id, row.get("evaluationId")), [])
+                if job
+                else [],
                 "evaluationId": row.get("evaluationId"),
                 "task": tasks.get(row.get("taskId")),
             }
@@ -334,16 +315,39 @@ async def source_review(session, source_id, *, check_id, tasks_offset, tasks_lim
             .order_by(Selector.business_entity_field_id, Selector.id)
         )
     )
+    fields = await field_contexts(session, source_id, selectors, results, job) if selectors else []
+    owners = [(source_id, f["businessObject"]["id"]) for f in fields if f["businessObject"]]
+    associated = (await source_contexts(session, [source_id], owners))[source_id]
+    by_id = {obj["id"]: obj for obj in associated}
+    for field in fields:
+        if obj := field["businessObject"]:
+            field["businessObject"] = by_id.get(obj["id"], obj)
+    check_tasks = []
+    check_task_total = 0
+    if job:
+        scope = f"FROM ({MONITORING_TASKS}) t WHERE source_id=:source AND job_id=:job"
+        params = {"source": source_id, "job": job.id, "offset": tasks_offset, "limit": tasks_limit}
+        check_task_total = await session.scalar(text(f"SELECT count(*) {scope}"), params)
+        task_rows = await session.execute(
+            text(f"SELECT * {scope} ORDER BY created_at DESC, id DESC OFFSET :offset LIMIT :limit"),
+            params,
+        )
+        check_tasks = [task_summary(row) for row in task_rows.mappings()]
     return {
+        "checkTasks": {
+            "items": check_tasks,
+            "total": check_task_total,
+            "offset": tasks_offset,
+            "limit": tasks_limit,
+        },
+        "associatedObjects": associated,
         "id": source_id,
         "source": source,
         "latestCheck": check_summary(latest),
         "latestCompletedCheck": check_summary(completed),
         "selectedCheck": check_summary(selected),
         "snapshot": await capture_snapshot(session, job),
-        "fields": await field_contexts(session, source_id, selectors, results, job)
-        if selectors
-        else [],
+        "fields": fields,
         "earlierTasks": await older_tasks(
             session, source_id, latest[0].id if latest else None, tasks_offset, tasks_limit
         ),

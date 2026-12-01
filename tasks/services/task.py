@@ -4,7 +4,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from sqlalchemy import (
+    String,
+    cast,
     func,
+    or_,
     select,
     update,
 )
@@ -12,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
+from sources.schemas.models import Source
 from tasks.api import dto
 from tasks.exceptions.exceptions import (
     CurrentWorkflowNotFound,
@@ -28,6 +32,12 @@ from tasks.schemas.models import (
     Workflow,
     WorkflowStatus,
     utc_now,
+)
+from tasks.services.display import (
+    enrich_tasks,
+    matching_source_ids,
+    matching_task_ids,
+    workflow_displays,
 )
 
 # ============================================================
@@ -593,14 +603,16 @@ class TasksService:
     async def get_workflow(
             self,
             workflow_id: int,
+            display: bool = False,
     ) -> dto.WorkflowResponse:
         workflow = await self._get_workflow(
             workflow_id
         )
 
-        return self._workflow_response(
-            workflow
-        )
+        result = self._workflow_response(workflow)
+        if display:
+            result.display = (await workflow_displays(self._session, [workflow]))[workflow.id]
+        return result
 
     async def get_current_workflow(
             self,
@@ -619,46 +631,46 @@ class TasksService:
             workflow
         )
 
-    async def list_source_workflows(
-            self,
-            source_id: int,
-            query: dto.Pagination,
-    ) -> dto.WorkflowListResponse:
-        condition = (
-                col(Workflow.source_id)
-                == source_id
-        )
-
+    async def list_source_workflows(self, source_id, query, *, display=False, search=None):
+        conditions = [Workflow.source_id == source_id] if source_id is not None else []
+        if search:
+            conditions.append(Workflow.source_id.in_(matching_source_ids(search)))
         total = await self._session.scalar(
-            select(func.count())
-            .select_from(Workflow)
-            .where(condition)
+            select(func.count()).select_from(Workflow).where(*conditions)
         )
-
-        workflows = await self._session.scalars(
-            select(Workflow)
-            .where(condition)
-            .order_by(
-                col(Workflow.id).desc()
+        rows = (
+            await self._session.scalars(
+                select(Workflow)
+                .where(*conditions)
+                .order_by(Workflow.created_at.desc(), Workflow.id.desc())
+                .offset(query.offset)
+                .limit(query.limit)
             )
-            .offset(query.offset)
-            .limit(query.limit)
-        )
-
+        ).all()
+        displays = await workflow_displays(self._session, rows) if display else {}
+        items = [self._workflow_response(row) for row in rows]
+        for item in items:
+            item.display = displays.get(item.id)
         return dto.WorkflowListResponse(
-            items=[
-                self._workflow_response(workflow)
-                for workflow in workflows
-            ],
-
-            total=total or 0,
-            offset=query.offset,
-            limit=query.limit,
+            items=items, total=total or 0, offset=query.offset, limit=query.limit
         )
 
     # ========================================================
     # Tasks
     # ========================================================
+
+    async def create_workflow_task(
+        self, workflow_id: int, request: dto.TaskCreateRequest
+    ) -> dto.TaskDetailResponse:
+        async with self._transaction():
+            workflow = await self._get_workflow(workflow_id, for_update=True)
+            self._ensure_workflow_active(workflow)
+            if (request.source_id, request.source_snapshot_id) != (
+                workflow.source_id, workflow.source_snapshot_id
+            ):
+                raise TaskConflict("The selected source or snapshot does not match this workflow")
+            task = await self._create_task_row(workflow_id, request)
+            return await self._task_detail_response(task, workflow)
 
     async def create_task(
             self,
@@ -786,19 +798,25 @@ class TasksService:
     async def get_task(
             self,
             task_id: int,
+        display: bool = False,
     ) -> dto.TaskDetailResponse:
         task = await self._get_task(
             task_id
         )
 
-        return await self._task_detail_response(
+        result = await self._task_detail_response(
             task, await self._get_workflow(task.workflow_id)
         )
+
+        if display:
+            await enrich_tasks(self._session, [result], detailed=True)
+        return result
 
     async def list_workflow_tasks(
             self,
             workflow_id: int,
             query: dto.Pagination,
+            display: bool = False,
     ) -> dto.TaskListResponse:
         await self._get_workflow(
             workflow_id
@@ -825,11 +843,11 @@ class TasksService:
             .limit(query.limit)
         )
 
+        items = [self._task_response(task) for task in tasks]
+        if display:
+            await enrich_tasks(self._session, items)
         return dto.TaskListResponse(
-            items=[
-                self._task_response(task)
-                for task in tasks
-            ],
+            items=items,
 
             total=total or 0,
             offset=query.offset,
@@ -994,17 +1012,42 @@ class TasksService:
     async def get_inbox(
             self,
             query: dto.InboxQuery,
+            *, completed: bool = False,
     ) -> dto.TaskInboxResponse:
-        filters = query.model_dump(mode="json", exclude={"offset", "limit"}, exclude_none=True)
-        conditions = self._inbox_conditions()
+        filters = query.model_dump(
+            mode="json", exclude={"offset", "limit", "display"}, exclude_none=True
+        )
+        conditions = (
+            [Task.status == TaskStatus.COMPLETED] if completed else self._inbox_conditions()
+        )
         columns = {
             "status": col(Task.status),
             "type": col(Task.type),
             "reason": col(Task.reason),
             "source_id": col(Workflow.source_id),
             "task_id": col(Task.id),
+            "finding": Task.metadata_json["evidenceStatus"].as_string(),
         }
-        conditions.extend(columns[name] == value for name, value in filters.items())
+        conditions.extend(
+            columns[name] == value for name, value in filters.items() if name in columns
+        )
+        if query.search:
+            q = query.search.strip().lower()
+            conditions.append(
+                or_(func.strpos(func.lower(Task.title), q) > 0, Task.id.in_(matching_task_ids(q)))
+            )
+        ordering = {
+            "source": (
+                select(Source.url).where(Source.id == Workflow.source_id).scalar_subquery(),
+                Workflow.source_id,
+            ),
+            "reason": (
+                func.coalesce(
+                    Task.metadata_json["evidenceStatus"].as_string(), cast(Task.reason, String)
+                ),
+            ),
+            "status": (Task.status,),
+        }.get(query.order, ())
 
         total = await self._session.scalar(
             select(func.count())
@@ -1029,7 +1072,7 @@ class TasksService:
             )
             .where(*conditions)
             .order_by(
-                col(Task.created_at).desc(), col(Task.id).desc()
+                *ordering, col(Task.created_at).desc(), col(Task.id).desc()
             )
             .offset(query.offset)
             .limit(query.limit)
@@ -1059,6 +1102,8 @@ class TasksService:
                 )
             )
 
+        if query.display:
+            await enrich_tasks(self._session, [item.task for item in items])
         return dto.TaskInboxResponse(
             items=items,
 

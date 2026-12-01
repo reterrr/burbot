@@ -88,7 +88,9 @@ async def test_workspace_groups_tasks_and_reads_the_selected_capture(domain, cli
     current = await read(client, path)
     field = current["fields"][0]
     assert field["businessField"]["name"] == "name"
-    assert field["businessObject"] == {"id": obj.id, "name": "Original"}
+    assert field["businessObject"]["id"] == obj.id
+    assert field["businessObject"]["name"] == "Original"
+    assert field["businessObject"]["entityName"]
     assert field["canonicalValue"] == field["previousEvidence"] == "Original"
     assert field["currentEvidence"] == "Updated"
     assert field["selectorVersionUuid"] == next_version

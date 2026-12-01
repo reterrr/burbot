@@ -1,17 +1,20 @@
 """Read evidence and the effective business value for an existing monitoring task."""
 
+import re
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from extraction.schemas.models import ExtractionRun, FieldObservation
+from extraction.schemas.models import ExtractionRun
 from extraction.schemas.selector import Selector, SelectorEvaluation, SelectorVersion
 from extraction.schemas.selector_tree import SelectorDefinition
-from extraction.services.repositories import ExtractionRepository
 from extraction.services.selector_execution import response as evaluation_response
 from extraction.services.selectors import SelectorService
 from monitoring.archives import archive_summary
+from monitoring.business_context import business_contexts
+from monitoring.evidence_display import comparison_values, observation_values
 from monitoring.models import MonitoringJob, MonitoringJobSelector, SourceCheckRun
 from monitoring.presentation import display_text, field_presentations, recorded_id, source_record
 from monitoring.security import MonitoringError
@@ -52,12 +55,40 @@ def evidence_changed(status):
     return {"FIELD_UNCHANGED": False, "FIELD_CHANGED": True}.get(status)
 
 
-async def observation_text(repo, observation_id):
-    if observation_id is None:
-        return None
-    observation = await repo.get(FieldObservation, observation_id)
-    values = [value.raw_value for value in await repo.observation_values(observation)]
-    return values[0] if len(values) == 1 else values
+def safe_diagnostics(value):
+    """Keep known diagnostic sentences and remove credentials from historical worker URLs."""
+    if isinstance(value, list):
+        return [safe_diagnostics(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    allowed = {
+        "No locator resolved this part uniquely.",
+        "Successful locators disagree about this part's value.",
+        "Recipe did not produce every part.",
+        "Assembled recipe value is too large.",
+        "Independent recipes disagree.",
+        "Every independent recipe must produce a complete result.",
+    }
+    out = {}
+    for key, item in value.items():
+        if (
+            key == "diagnostic"
+            and item not in allowed
+            and not re.fullmatch(r"Locator matched [0-9]+ fragments\.", str(item))
+        ):
+            continue
+        if key == "pageUrl" and isinstance(item, str):
+            try:
+                url = urlsplit(item)
+                if url.scheme in ("https", "http") and url.hostname:
+                    out[key] = urlunsplit(
+                        (url.scheme, url.netloc.rsplit("@", 1)[-1], url.path, "", "")
+                    )
+            except ValueError:
+                pass
+        else:
+            out[key] = safe_diagnostics(item)
+    return out
 
 
 async def recorded_selector(session, job, run, field):
@@ -129,7 +160,7 @@ async def recorded_selector(session, job, run, field):
             pass
         else:
             if stored.result.selector_version_uuid == version.uuid:
-                diagnostics = stored.portable()
+                diagnostics = safe_diagnostics(stored.portable())
     return {
         "identity": identity.portable(),
         "versionId": version.id,
@@ -256,9 +287,13 @@ async def review_detail(session, task_id):
     previous = field.get("previousObservationId", field.get("baselineObservationId"))
     current = field.get("observationId")
     status = field.get("status")
-    repo = ExtractionRepository(session)
-    previous_evidence = await observation_text(repo, previous)
-    current_evidence = await observation_text(repo, current)
+    observations = await observation_values(
+        session, [i for i in (previous, current) if recorded_id(i)]
+    )
+    values = comparison_values(observations, field, job)
+    if context["businessObject"]:
+        oid = context["businessObject"]["id"]
+        context["businessObject"] = (await business_contexts(session, [oid])).get(oid)
     review_source = {"id": source["id"], "url": source["url"]}
     if source["name"] is not None:
         review_source["name"] = source["name"]
@@ -271,8 +306,7 @@ async def review_detail(session, task_id):
         "businessObjectFieldId": slot_id,
         "previousObservationId": previous,
         "observationId": current,
-        "previousEvidence": previous_evidence,
-        "currentEvidence": current_evidence,
+        **values,
         "evaluationId": field.get("evaluationId"),
         "selector": selector,
         "evaluation": evaluation,
@@ -285,13 +319,13 @@ async def review_detail(session, task_id):
         "comparison": field.get("comparison", "accepted_baseline" if previous else None),
         "evidenceStatus": field.get("evidenceStatus", EVIDENCE_STATUS.get(status)),
         "evidenceChanged": field.get("evidenceChanged", evidence_changed(status)),
-        "requiresReview": task.status in OPEN_REVIEW_STATUSES,
+        "requiresReview": task.status in OPEN_REVIEW_STATUSES and workflow.status == "active",
         "referenceDisplays": reference_displays(
             references,
             source,
             snapshot,
             run,
             context,
-            {previous: previous_evidence, current: current_evidence},
+            {previous: values["previousEvidence"], current: values["currentEvidence"]},
         ),
     }
