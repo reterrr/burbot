@@ -112,3 +112,81 @@ The read API is a foundation only. Current sidepanel data access and local
 `Import → View → Commit` remain unchanged. The next milestone integrates a
 new UI flow and direct server commits with its own outbox. Do **not** switch
 the existing production UI to this mode yet.
+
+
+## Phase 2 — atomic server-first Commit (opt-in)
+
+The Firefox v2 workspace now sends reviewed changes to:
+
+\`POST /api/v1/extension-sync/v2/commits\`
+
+Authentication is the existing workspace-scoped bearer token. A v2 Commit
+requires \`can_create\` (for new identities) and \`can_commit\`. No
+\`--bind-existing\` grant is necessary for new business data.
+
+Example (simplified; schema field versions must be fetched from \`GET /schema\`):
+
+\`\`\`json
+{
+  "workspaceUuid": "<new-workspace-uuid>",
+  "operationId": "<stable-request-uuid>",
+  "schemaRevisionId": "31",
+  "changes": [
+    {
+      "identity": { "localObjectId": "PR_NEW_001", "localType": "project" },
+      "create": true,
+      "fields": [{
+        "persistentKey": "name",
+        "fieldVersionId": "<server-field-version>",
+        "expectedValueId": null,
+        "value": "Nowy projekt"
+      }]
+    }
+  ]
+}
+\`\`\`
+
+All changes are atomic in **one backend PostgreSQL transaction**:
+
+1. Validate workspace bearer token, permissions and pinned schema revision.
+2. Reject duplicate identity entries and ambiguous create/edit modes.
+3. Create and bind all requested root identities, then nested identities.
+4. Validate every field, enum/typed value, current value head and collection
+   revision before updating canonical fields.
+5. Set nested owner references on the server, never from imported values.
+6. Write a receipt keyed by \`(workspace_uuid, operation_uuid)\` in the same
+   transaction. A retried identical request returns the same receipt without
+   creating a duplicate. Different contents with a reused operation UUID fail.
+7. Roll back **all** identities and field updates on any error.
+
+Existing v2 identities require \`create: false\`, and \`expectedValueId\` /
+\`expectedCollectionRevision\` must match the pinned server View. The backend
+responds with 409 on conflicts; it never silently overwrites another edit.
+References may point to other already workspace-bound canonical object IDs
+or exact local identity objects within the same request; cross-workspace
+reference IDs are forbidden.
+
+Read and write APIs use string BIGINT IDs (JavaScript must not coerce large
+server IDs into numbers).
+
+### Operational limits
+
+This endpoint commits *reviewed business values*. It does not import HTML/PDF
+SourceSnapshots, evidence, raw local file blobs or unpublished selectors.
+Those still require an explicit future provenance/file migration step.
+The v2 importer rejects unsupported metadata rather than dropping it.
+
+This is a forward-only release: do not replay legacy queue operations or
+reconcile historical PostgreSQL and SQLite into the new workspace.
+
+### Verification
+
+GitHub Actions runs \`tests/test_extension_sync_postgres.py\` against a fresh
+ephemeral PostgreSQL test schema and ensures rollback, idempotency, nested
+ownership and workspace isolation. Use the same command locally against
+a **disposable** database:
+
+\`\`\`bash
+COLLECTIONS_TEST_DATABASE_URL='postgresql+asyncpg://USER:PASS@HOST:5432/TEST_DB' \
+  python -m pytest -q tests/test_extension_sync_postgres.py
+\`\`\`
