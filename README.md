@@ -73,6 +73,9 @@ The Burbot business schema and workspace identity API connect the Firefox
 extension to Business Layer definitions, objects, selectors and reviewed
 commits. [Schema bootstrap and workspace setup](docs/extension-sync.md)
 
+Use the [read-only reconciliation CLI](docs/reconciliation.md) to compare a
+committed Firefox backup with PostgreSQL and diagnose the Continuous Sync queue.
+
 ## One-time Firefox SQLite import
 
 Use the [SQLite seeder](docs/sqlite-seed.md) to preview and import an existing

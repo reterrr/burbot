@@ -79,8 +79,10 @@ def timestamp(value):
 
 
 @contextmanager
-def open_sqlite(path: Path):
+def open_sqlite(path: Path, *, immutable=False):
     uri = path.resolve(strict=True).as_uri() + "?mode=ro"
+    if immutable:
+        uri += "&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only = ON")
@@ -151,12 +153,16 @@ class LocalObject:
 
 @dataclass
 class Workspace:
+    # The auditor can retain JSON decimal literals without changing seed serialization.
+    parse_record = staticmethod(json_object)
+
     db: sqlite3.Connection
     report: Report
     tables: set[str] = field(default_factory=set)
     state: dict = field(default_factory=dict)
     workspace_uuid: UUID | None = None
     objects: dict[tuple, LocalObject] = field(default_factory=dict)
+    positions: dict[tuple, int] = field(default_factory=dict)
     blobs: dict[str, dict] = field(default_factory=dict)
     imports: dict[str, dict] = field(default_factory=dict)
     trees: dict[str, dict] = field(default_factory=dict)
@@ -256,13 +262,13 @@ class Workspace:
                 parentTable=failure["parent"],
                 foreignKeyIndex=failure["fkid"],
             )
-        state_rows = self.rows("workspace_state")
+        state_rows = list(self.rows("workspace_state"))
         if state_rows:
-            self.state = json_object(state_rows[0]["state_json"])
+            self.state = self.parse_record(state_rows[0]["state_json"])
             self.report.sqlite["workspaceRevision"] = state_rows[0]["revision"]
         if "workspace_objects" not in self.tables and "objects" not in self.state:
             raise ValueError("The database does not contain a Firefox workspace")
-        identities = self.rows("backend_workspace_identity")
+        identities = list(self.rows("backend_workspace_identity"))
         if identities:
             self.workspace_uuid = UUID(identities[0]["workspace_uuid"])
         self.read_objects()
@@ -275,7 +281,7 @@ class Workspace:
         normalized = []
         for row in self.rows("workspace_objects"):
             try:
-                values = json_object(row["values_json"])
+                values = self.parse_record(row["values_json"])
                 meta = {
                     key: json.loads(row[column], parse_constant=reject_constant)
                     if column.endswith("_json")
@@ -507,6 +513,7 @@ class Workspace:
             dictionary = dictionaries.get(row["type"])
             if (
                 dictionary is not None
+                and "value" in row
                 and dictionary.get(row.get("geography_object_id")) != row["value"]
             ):
                 self.report.add(
@@ -521,9 +528,15 @@ class Workspace:
                 "objectId": row["object_id"],
                 "type": row["type"],
                 "role": row["role"],
-                "value": row["value"],
                 "geographyGroupId": group,
             }
+            if "value" in row:
+                item["value"] = row["value"]
+            else:
+                # Schema 18 replaced the legacy text with official names and codes.
+                item.update(
+                    name=row["name"], terytCode=row["teryt_code"], nutsCode=row["nuts_code"]
+                )
             if row.get("operator_object_id") is not None:
                 item["operatorId"] = row["operator_object_id"]
             geography.append(item)
@@ -585,9 +598,12 @@ class Workspace:
     def payload_rows(self, table):
         for row in self.rows(table):
             try:
-                payload = json_object(row["payload_json"])
+                payload = self.parse_record(row["payload_json"])
                 if str(payload.get("objectId", row["object_id"])) != row["object_id"]:
                     raise ValueError("Payload and SQLite owner differ")
+                if isinstance(payload.get("id"), str) and "position" in row:
+                    kind = "funding" if table == "financing_rules" else "document"
+                    self.positions[row["object_id"], kind, payload["id"]] = row["position"]
                 yield {"objectId": row["object_id"], **payload}
             except (TypeError, ValueError) as error:
                 self.report.add("failed", table, row["row_key"], str(error), payload=row)
