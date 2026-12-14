@@ -69,6 +69,9 @@ def summarize(catalog, details, queue):
 def markdown(summary):
     q = summary["queue"]
 
+    def yes_no(flag):
+        return "Yes" if flag else "No"
+
     def counts(values):
         return ", ".join(f"`{key}` {values[key]}" for key in sorted(values)) or "None"
 
@@ -88,8 +91,10 @@ def markdown(summary):
         "",
         "## Identity and nested records",
         "",
-        f"PostgreSQL has {summary['bindings']['server']} workspace bindings. "
-        f"SQLite caches {summary['bindings']['cached']}.",
+        "| Workspace bindings | Count |",
+        "| --- | ---: |",
+        f"| PostgreSQL | {summary['bindings']['server']} |",
+        f"| Cached in SQLite | {summary['bindings']['cached']} |",
         "",
         "Root bindings — " + counts(summary["roots"]),
         "",
@@ -107,16 +112,20 @@ def markdown(summary):
         "",
         "## Continuous Sync",
         "",
-        f"Mode `{q['mode']}`. The workspace is enabled `{q['workspaceEnabled']}` "
-        f"and commit permission is `{q['canCommit']}`. "
-        f"Stored origin present `{q['originPresent']}`. "
-        f"Cached registry present `{q['registryPresent']}`.",
+        "| Stored configuration | Result |",
+        "| --- | --- |",
+        f"| Continuous mode | `{q['mode']}` |",
+        f"| Server workspace enabled | {yes_no(q['workspaceEnabled'])} |",
+        f"| Server allows commits | {yes_no(q['canCommit'])} |",
+        f"| Backend origin saved | {yes_no(q['originPresent'])} |",
+        f"| Registry cached | {yes_no(q['registryPresent'])} |",
         "",
         "Outbox statuses — " + counts(q["statuses"]),
         "",
-        f"{q['zeroAttemptQueued']} continuous operations are queued with zero attempts. "
-        f"{q['zeroAttemptEligible']} pass the stored automatic claim checks at "
-        f"{q['evaluatedAtMs']} ms since epoch (`{q['clock']}`).",
+        f"**Queued with zero attempts** — {q['zeroAttemptQueued']}. "
+        f"**Eligible for automatic claim among them** — {q['zeroAttemptEligible']}.",
+        "",
+        f"Claim checks use {q['evaluatedAtMs']} ms since the Unix epoch (`{q['clock']}`).",
         "",
         "Observed claim gates for these operations — " + counts(q["zeroAttemptGates"]),
         "",
