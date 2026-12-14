@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from extension_sync.contracts import (
     Commit,
+    Id,
     ReportCapture,
     Resolve,
     SelectorPreview,
@@ -19,6 +20,7 @@ from extension_sync.contracts import (
 )
 from extension_sync.identity import authenticate
 from extension_sync.operations import SyncOperations
+from extension_sync.read import WorkspaceReader
 from extraction.exceptions import ExtractionConflict, ExtractionNotFound, ExtractionValidationError
 from shared.database import get_session
 
@@ -118,3 +120,37 @@ async def selector(request: SelectorSync, session: Session, credentials: Credent
 @router.post("/captures")
 async def capture(request: ReportCapture, session: Session, credentials: Credentials):
     return await execute(session, credentials, "capture", request)
+
+
+@router.get("/objects")
+async def list_objects(
+    session: Session,
+    credentials: Credentials,
+    response: Response,
+    entity: str | None = Query(default=None, max_length=100),
+    search: str | None = Query(default=None, min_length=1, max_length=100),
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: Id | None = None,
+):
+    """List only canonical objects explicitly bound to this token's workspace."""
+    response.headers["Cache-Control"] = "no-store"
+    async with session.begin():
+        workspace = await authenticate(
+            session, credentials.credentials if credentials else None, lock=False
+        )
+        return await WorkspaceReader(session, workspace).list(
+            entity=entity, search=search, limit=limit, cursor=cursor
+        )
+
+
+@router.get("/objects/{object_id}")
+async def get_object(
+    object_id: Id, session: Session, credentials: Credentials, response: Response
+):
+    """Get an existing bound object with field, version and collection heads."""
+    response.headers["Cache-Control"] = "no-store"
+    async with session.begin():
+        workspace = await authenticate(
+            session, credentials.credentials if credentials else None, lock=False
+        )
+        return await WorkspaceReader(session, workspace).get(int(object_id))
