@@ -36,6 +36,9 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["schemas", "business_layer", "shared", "sources", "extraction", "tasks", "monitoring", "extension_sync"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"scripts/burbot_sqlite_input.py" = "scripts/burbot_sqlite_input.py"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"

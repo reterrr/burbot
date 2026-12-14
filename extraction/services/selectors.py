@@ -103,27 +103,41 @@ class SelectorService:
         return values
 
     async def definition(self, row, selector_uuid):
-        return (await self._versions([row], selector_uuid))[0]
+        return (await self._versions([row], {row.selector_id: selector_uuid}))[0]
 
     async def tree(self, row):
+        return (await self.trees([row]))[row.id]
+
+    async def trees(self, selectors):
+        """Materialize one bounded batch of portable graphs without taking row locks."""
+        uuids = {row.id: row.uuid for row in selectors}
         rows = list(
             await self.session.scalars(
                 select(SelectorVersion)
-                .where(SelectorVersion.selector_id == row.id)
-                .order_by(SelectorVersion.version_no)
+                .where(SelectorVersion.selector_id.in_(uuids.keys()))
+                .order_by(SelectorVersion.selector_id, SelectorVersion.version_no)
             )
         )
-        header = {**row.metadata_json, "uuid": row.uuid}
-        if row.active_version_id is not None:
-            header["activeVersionUuid"] = next(
-                version.uuid for version in rows if version.id == row.active_version_id
+        grouped = defaultdict(list)
+        definitions = defaultdict(list)
+        for version, definition in zip(rows, await self._versions(rows, uuids), strict=True):
+            grouped[version.selector_id].append(version)
+            definitions[version.selector_id].append(definition)
+        result = {}
+        for row in selectors:
+            versions = grouped[row.id]
+            header = {**row.metadata_json, "uuid": row.uuid}
+            if row.active_version_id is not None:
+                header["activeVersionUuid"] = next(
+                    version.uuid for version in versions if version.id == row.active_version_id
+                )
+            tree = SelectorTree.model_validate(
+                {"selector": header, "versions": definitions[row.id]}
             )
-        tree = SelectorTree.model_validate(
-            {"selector": header, "versions": await self._versions(rows, row.uuid)}
-        )
-        return tree, rows
+            result[row.id] = tree, versions
+        return result
 
-    async def _versions(self, rows, selector_uuid):
+    async def _versions(self, rows, selector_uuids):
         async def children(model, key, parents):
             grouped = defaultdict(list)
             if parents:
@@ -145,7 +159,7 @@ class SelectorService:
             definition = {
                 **row.metadata_json,
                 "uuid": row.uuid,
-                "selectorUuid": selector_uuid,
+                "selectorUuid": selector_uuids[row.selector_id],
                 "versionNo": row.version_no,
                 "status": row.status,
                 "recipes": [],
