@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from extension_sync.contracts import (
     Commit,
+    V2Commit,
     Id,
     ReportCapture,
     Resolve,
@@ -20,6 +21,7 @@ from extension_sync.contracts import (
 )
 from extension_sync.identity import authenticate
 from extension_sync.operations import SyncOperations
+from extension_sync.backend_first import BackendFirstOperations
 from extension_sync.read import WorkspaceReader
 from extraction.exceptions import ExtractionConflict, ExtractionNotFound, ExtractionValidationError
 from shared.database import get_session
@@ -154,3 +156,16 @@ async def get_object(
             session, credentials.credentials if credentials else None, lock=False
         )
         return await WorkspaceReader(session, workspace).get(int(object_id))
+
+
+@router.post("/v2/commits")
+async def commit_v2(request: V2Commit, session: Session, credentials: Credentials):
+    """Atomic identity creation and reviewed values: opt-in v2 only.
+
+    The HTTP transaction includes all object bindings, field writes, and the
+    operation receipt. Legacy /commits remains untouched.
+    """
+    token = credentials.credentials if credentials else None
+    async with session.begin():
+        workspace = await authenticate(session, token, request.workspace_uuid)
+        return await BackendFirstOperations(session, workspace).commit_v2(request)
