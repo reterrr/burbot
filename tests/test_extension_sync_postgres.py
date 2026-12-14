@@ -906,3 +906,131 @@ async def test_backend_first_read_nested_items_and_geography_contract(workspace)
     assert item["identity"]["localObjectId"] == root["identity"]["localObjectId"]
     assert item["identity"]["localType"] == "project"
     assert item["identity"]["target"] == {"kind": "document", "id": "future-document-1"}
+
+
+async def test_v2_atomic_create_nested_owner_and_receipt_replay(workspace):
+    client, factory, namespace, _, token, _, _, _ = workspace
+    schema = await registry(workspace)
+    project = entity(schema, "project")
+    geography = entity(schema, "geography")
+    operation = str(uuid4())
+    name = field(project, "name")
+    geo_name = field(geography, "name")
+    body = {
+        "workspaceUuid": namespace,
+        "operationId": operation,
+        "schemaRevisionId": schema["revisionId"],
+        "changes": [
+            {
+                "identity": identity("V2_PROJECT_NEW"),
+                "create": True,
+                "fields": [{
+                    "persistentKey": "name",
+                    "fieldVersionId": name["fieldVersionId"],
+                    "expectedValueId": None,
+                    "value": "Backend-first project",
+                }],
+            },
+            {
+                "identity": identity(
+                    "V2_PROJECT_NEW", target={"kind": "geography", "id": "geo-1"}
+                ),
+                "create": True,
+                "fields": [{
+                    "persistentKey": "name",
+                    "fieldVersionId": geo_name["fieldVersionId"],
+                    "expectedValueId": None,
+                    "value": "Rzeszow",
+                }],
+            },
+        ],
+    }
+    res = await client.post(PREFIX + "/v2/commits", headers=auth(token), json=body)
+    assert res.status_code == 200, res.text
+    result = res.json()
+    assert result["status"] == "SYNCED"
+    assert len(result["objects"]) == 2
+    assert result["objects"][0]["objectFields"]["name"]["value"] == "Backend-first project"
+    nested = result["objects"][1]
+    owner = nested["objectFields"]["project_owner"]["value"]
+    assert owner == result["objects"][0]["businessObjectId"]
+    assert nested["objectFields"]["name"]["value"] == "Rzeszow"
+    assert (await client.post(
+        PREFIX + "/v2/commits", headers=auth(token), json=body
+    )).json() == result
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(BusinessObject)) == 2
+        assert await session.scalar(select(func.count()).select_from(ExternalObjectBinding)) == 2
+
+    updated = {
+        "workspaceUuid": namespace,
+        "operationId": str(uuid4()),
+        "schemaRevisionId": schema["revisionId"],
+        "changes": [{
+            "identity": identity("V2_PROJECT_NEW"),
+            "create": False,
+            "fields": [{
+                "persistentKey": "name",
+                "fieldVersionId": name["fieldVersionId"],
+                "expectedValueId": result["objects"][0]["objectFields"]["name"]["valueId"],
+                "value": "Updated on backend",
+            }],
+        }],
+    }
+    changed = await client.post(PREFIX + "/v2/commits", headers=auth(token), json=updated)
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["objects"][0]["objectFields"]["name"]["value"] == "Updated on backend"
+    stale = dict(updated, operationId=str(uuid4()))
+    denied = await client.post(PREFIX + "/v2/commits", headers=auth(token), json=stale)
+    assert denied.status_code == 409
+    assert denied.json()["detail"]["code"] == "CANONICAL_VALUE_CHANGED"
+
+
+async def test_v2_rejects_bad_batch_without_leaking_objects(workspace):
+    client, factory, namespace, other, token, readonly, _, _ = workspace
+    schema = await registry(workspace)
+    project = entity(schema, "project")
+    title = field(project, "name")
+    body = {
+        "workspaceUuid": namespace,
+        "operationId": str(uuid4()),
+        "schemaRevisionId": schema["revisionId"],
+        "changes": [
+            {
+                "identity": identity("V2_MUST_ROLLBACK"),
+                "create": True,
+                "fields": [{
+                    "persistentKey": "name",
+                    "fieldVersionId": title["fieldVersionId"],
+                    "expectedValueId": None,
+                    "value": "Must rollback",
+                }],
+            },
+            {
+                "identity": identity("V2_MUST_ROLLBACK_2"),
+                "create": True,
+                "fields": [{
+                    "persistentKey": "name",
+                    "fieldVersionId": title["fieldVersionId"],
+                    "expectedValueId": None,
+                    "value": "Original",
+                }, {
+                    "persistentKey": "nonexistent_field",
+                    "fieldVersionId": title["fieldVersionId"],
+                    "expectedValueId": None,
+                    "value": "unsupported",
+                }],
+            },
+        ],
+    }
+    refused = await client.post(PREFIX + "/v2/commits", headers=auth(token), json=body)
+    assert refused.status_code == 409, refused.text
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(BusinessObject)) == 0
+        assert await session.scalar(select(func.count()).select_from(ExternalObjectBinding)) == 0
+    assert (await client.post(
+        PREFIX + "/v2/commits", headers=auth(readonly), json={**body, "workspaceUuid": other}
+    )).status_code == 403
+    assert (await client.post(
+        PREFIX + "/v2/commits", headers=auth(token), json={**body, "workspaceUuid": other}
+    )).status_code == 403

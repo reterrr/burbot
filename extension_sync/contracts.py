@@ -129,3 +129,29 @@ class ReportCapture(PortableModel):
     source_snapshot_id: Id
     page_url: Annotated[str, StringConstraints(max_length=2048)]
     result: SelectorEvaluationResult
+
+
+class V2FieldPatch(PortableModel):
+    """Reviewed value against an exact schema field and canonical value head."""
+
+    persistent_key: FieldKey
+    field_version_id: Id
+    expected_value_id: Id | None
+    expected_collection_revision: Annotated[int, Field(strict=True, ge=0, le=MAX_ID)] | None = None
+    value: Any
+
+
+class V2ObjectChange(PortableModel):
+    identity: Identity
+    # True only for genuinely new identities. Existing objects must be edited.
+    create: bool = False
+    fields: list[V2FieldPatch] = Field(min_length=1, max_length=200)
+
+
+class V2Commit(PortableModel):
+    """Atomic, receipt-backed v2 write. Never accepts legacy SQLite revisions."""
+
+    workspace_uuid: UUID
+    operation_id: UUID
+    schema_revision_id: Id
+    changes: list[V2ObjectChange] = Field(min_length=1, max_length=200)
