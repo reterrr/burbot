@@ -1532,6 +1532,30 @@
           "type": "string"
         },
         {
+          "key": "name",
+          "persistentKey": "name",
+          "nullable": true,
+          "cardinality": "one",
+          "label": "Oficjalna nazwa TERYT",
+          "type": "string"
+        },
+        {
+          "key": "terytCode",
+          "persistentKey": "terytCode",
+          "nullable": true,
+          "cardinality": "one",
+          "label": "Kod TERYT",
+          "type": "string"
+        },
+        {
+          "key": "nutsCode",
+          "persistentKey": "nutsCode",
+          "nullable": true,
+          "cardinality": "one",
+          "label": "Kod NUTS",
+          "type": "string"
+        },
+        {
           "key": "operatorId",
           "persistentKey": "operatorId",
           "nullable": true,
