@@ -809,3 +809,100 @@ async def test_bulk_selector_preview_nested_target_review_replay_and_conflict(wo
         assert (await session.execute(canonical_query)).all() == canonical_before
         for model in (FieldObservation, MonitoringSource, MonitoringJob, SourceCheckSchedule):
             assert await session.scalar(select(func.count()).select_from(model)) == 0
+
+
+async def test_backend_first_read_api_is_workspace_scoped_and_paginated(workspace):
+    client, factory, namespace, other, token, readonly, _, _ = workspace
+    first = await resolve(workspace, action="create")
+    second = await resolve(
+        workspace, identity("FUTURE_PROJECT_2", "project"), action="create"
+    )
+    schema = await registry(workspace)
+    committed = await client.post(
+        PREFIX + "/commits",
+        headers=auth(token),
+        json=commit_payload(namespace, schema, first, "name", "Future project from backend"),
+    )
+    assert committed.status_code == 200, committed.text
+
+    missing_token = await client.get(PREFIX + "/objects")
+    assert missing_token.status_code == 401
+    foreign = await client.get(PREFIX + "/objects", headers=auth(readonly))
+    assert foreign.status_code == 200, foreign.text
+    assert foreign.json()["items"] == []
+    foreign_detail = await client.get(
+        PREFIX + "/objects/" + first["businessObjectId"], headers=auth(readonly)
+    )
+    assert foreign_detail.status_code == 404
+
+    # Page only explicitly workspace-bound objects, with stable BIGINT cursors.
+    page1 = await client.get(
+        PREFIX + "/objects", headers=auth(token), params={"entity": "project", "limit": 1}
+    )
+    assert page1.status_code == 200, page1.text
+    content = page1.json()
+    assert content["workspaceUuid"] == namespace
+    assert content["schemaRevisionId"] == schema["revisionId"]
+    assert len(content["items"]) == 1
+    assert content["nextCursor"] is not None
+    page2 = await client.get(
+        PREFIX + "/objects",
+        headers=auth(token),
+        params={"entity": "project", "limit": 1, "cursor": content["nextCursor"]},
+    )
+    assert page2.status_code == 200, page2.text
+    assert len(page2.json()["items"]) == 1
+    assert page2.json()["nextCursor"] is None
+    assert {content["items"][0]["businessObjectId"], page2.json()["items"][0]["businessObjectId"]} == {
+        first["businessObjectId"], second["businessObjectId"]
+    }
+
+    single = await client.get(
+        PREFIX + "/objects/" + first["businessObjectId"], headers=auth(token)
+    )
+    assert single.status_code == 200, single.text
+    assert single.json()["objectFields"]["name"]["value"] == "Future project from backend"
+    assert single.json()["objectFields"]["name"]["fieldVersionId"]
+    assert single.json()["objectFields"]["name"]["valueId"]
+    searched = await client.get(
+        PREFIX + "/objects",
+        headers=auth(token),
+        params={"entity": "project", "search": "Future project from backend"},
+    )
+    assert searched.status_code == 200, searched.text
+    assert [item["businessObjectId"] for item in searched.json()["items"]] == [
+        first["businessObjectId"]
+    ]
+    bad_type = await client.get(
+        PREFIX + "/objects", headers=auth(token), params={"entity": "unknown"}
+    )
+    assert bad_type.status_code == 422
+    assert (await client.get(
+        PREFIX + "/objects", headers=auth(token), params={"limit": 101}
+    )).status_code == 422
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(ExternalObjectBinding)) == 2
+
+
+async def test_backend_first_read_nested_items_and_geography_contract(workspace):
+    client, _, _, _, token, _, _, _ = workspace
+    schema = await registry(workspace)
+    geography = entity(schema, "geography")
+    for key in ("value", "name", "terytCode", "nutsCode"):
+        assert field(geography, key)["persistentKey"] == key
+    root = await resolve(workspace, action="create")
+    document = await resolve(
+        workspace,
+        identity(target={"kind": "document", "id": "future-document-1"}),
+        action="create",
+    )
+    listing = await client.get(
+        PREFIX + "/objects", headers=auth(token), params={"entity": "document"}
+    )
+    assert listing.status_code == 200, listing.text
+    assert len(listing.json()["items"]) == 1
+    item = listing.json()["items"][0]
+    assert item["businessObjectId"] == document["businessObjectId"]
+    assert item["identity"]["localObjectId"] == root["identity"]["localObjectId"]
+    assert item["identity"]["localType"] == "project"
+    assert item["identity"]["target"] == {"kind": "document", "id": "future-document-1"}
